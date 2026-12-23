@@ -28,3 +28,14 @@ members, accepted auditionees who are sitting out the current cycle, next-cycle
 singers who aren't active in ChoirGenius, and likely departures. On the second
 send date, returning members and auditionees joining the next cycle each receive
 a welcome email. Nothing is sent during the last cycle of the season.
+
+## Testing & upgrades
+
+    .venv/Scripts/python.exe -m unittest
+
+Dependencies are deliberately unpinned, so run the tests against the latest versions
+before deploying: `pip install --upgrade --upgrade-strategy eager -r requirements.txt`.
+
+`test_end_to_end.py` runs every deployed function using the real libraries, redirecting
+their network traffic to a local fake of Monday.com, ChoirGenius, Key Vault, managed
+identity, and Microsoft Graph (`fake_cloud.py`). It never touches live services.

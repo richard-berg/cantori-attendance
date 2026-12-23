@@ -1,0 +1,465 @@
+"""Runs every deployed function against fake_cloud, from raw upstream responses to outgoing email.
+
+These are the tests to trust when upgrading Python or any dependency.
+"""
+
+import datetime as real
+import json
+from unittest.mock import patch
+
+import azure.functions as func
+from aiohttp import web
+from azure.functions.timer import TimerRequest
+from bs4 import BeautifulSoup
+
+import function_app
+from fake_cloud import Call, FakeCloudTestCase
+
+CHOIRGENIUS = "cantori.choirgenius.com"
+GRAPH = "graph.microsoft.com"
+SENDER = "richard.berg@cantorinewyork.com"
+ATTENDANCE = "attendance@cantorinewyork.com"
+SECTION_LEADERS = "sectionleaders@cantorinewyork.com"
+JANARA = "janara.kellerman@cantorinewyork.com"
+
+FUNCTIONS = {f.get_function_name(): f for f in function_app.app.get_functions()}
+
+VOICE_PARTS = ["Soprano 1", "Alto 1", "Tenor 1", "Bass 2"]  # in board order, i.e. SATB
+
+# Name, voice part, status for each concert cycle, chorus emails
+ROSTER = [
+    ("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes"),
+    ("Tess Tenor", "Tenor 1", "Partial", "Yes", "Yes", "Yes"),
+    ("Zoë Alto", "Alto 1", "Yes", "No", "No", ""),
+    ("Sam Soprano", "Soprano 1", "Yes", "Maybe", "Yes", "Yes"),
+    ("May Be", "Soprano 1", "Maybe", "Yes", "Yes", "Yes"),
+    ("Rita Returner", "Alto 1", "No", "Yes", "Yes", ""),
+    ("Join Er", "Tenor 1", "", "Yes", "Yes", ""),
+]
+CYCLES = ["Oct 30-31, 2026", "Dec 20, 2026", "Mar 13-14, 2027"]
+
+AUDITIONS = [
+    ("Join Er", "2026-27", "Accepted"),
+    ("New Comer", "2026-27", "Accepted"),
+    ("Not Quite", "2026-27", "Declined"),
+    ("Old News", "2025-26", "Accepted"),
+]
+
+# blank = hasn't marked their plans
+ACTUAL = """Attendance\r
+,"Fall Retreat, Day 1",Rehearsal,Rehearsal\r
+,09-26-2026,10-01-2026,10-08-2026\r
+Ben Bass,1,1,1\r
+Tess Tenor,1,1,0.5\r
+Zoë Alto,0,1,0\r
+Sam Soprano,1,0,\r
+May Be,1,1,1\r
+""".replace("\n", "")
+
+PROJECTED = """Forecast\r
+,"Fall Retreat, Day 1",Rehearsal,Rehearsal,Rehearsal,Rehearsal\r
+,09-26-2026,10-01-2026,10-08-2026,10-15-2026,10-22-2026\r
+Ben Bass,1,1,1,1,1\r
+Tess Tenor,1,1,0.5,0.5,\r
+Zoë Alto,0,1,0,0,1\r
+Sam Soprano,1,0,,,\r
+May Be,1,1,1,1,1\r
+""".replace("\n", "")
+
+NEXT_CYCLE = """Forecast\r
+,Rehearsal,Rehearsal\r
+,11-05-2026,11-12-2026\r
+Ben Bass,,\r
+""".replace("\n", "")
+
+CONCERTS = """Forecast\r
+,Concert,Concert\r
+,10-30-2026,10-31-2026\r
+Ben Bass,1,1\r
+Tess Tenor,1,1\r
+Zoë Alto,0,0\r
+Sam Soprano,1,0\r
+May Be,1,1\r
+""".replace("\n", "")
+
+ACTIVE = [
+    ("Ben Bass", "ben@example.com", "Bass 2"),
+    ("Tess Tenor", "tess@elsewhere.example.com", "Tenor 1"),
+    ("Zoë Alto", "zoë@example.com", "Soprano 1"),
+    ("May Be", "may@example.com", "Soprano 1"),
+    ("Mystery Guest", "mystery@example.com", "Alto 1"),
+]
+
+
+def _email(name: str) -> str:
+    return f"{name.split()[0].lower()}@example.com"
+
+
+def _columns(**titles_and_text: str) -> list[dict]:
+    return [{"column": {"title": t}, "text": text} for t, text in titles_and_text.items()]
+
+
+def _roster_board() -> dict:
+    ids = {str(n + 10): part for n, part in enumerate(VOICE_PARTS)}
+    settings = {
+        "labels": ids,
+        "labels_positions_v2": {**{id: n for n, id in enumerate(ids)}, "5": 99},
+        "labels_colors": {id: {"color": f"#00000{n}", "border": "#fff"} for n, id in enumerate(ids)},
+    }
+    items = [
+        {
+            "name": name,
+            "column_values": _columns(
+                **{"Voice Part": part, "Email": _email(name), "Chorus Emails": emails},
+                **dict(zip(CYCLES, states)),
+            ),
+        }
+        for name, part, *states, emails in ROSTER
+    ]
+    return {
+        "columns": [
+            {"title": "Name", "settings_str": "{}"},
+            {"title": "Voice Part", "settings_str": json.dumps(settings)},
+        ],
+        "items_page": {"items": items},
+    }
+
+
+def _audition_board() -> dict:
+    items = [
+        {"name": name, "group": {"title": group}, "column_values": _columns(EMAIL=_email(name), RESULT=result)}
+        for name, group, result in AUDITIONS
+    ]
+    return {"items_page": {"items": items}}
+
+
+def _frozen(now: real.datetime):
+    """date & datetime classes that tell the given time, and otherwise work like the real ones"""
+
+    class FrozenMeta(type):
+        def __instancecheck__(cls, obj):
+            return isinstance(obj, cls.__bases__[0])
+
+    class FrozenDate(real.date, metaclass=FrozenMeta):
+        @classmethod
+        def today(cls):
+            return now.date()
+
+    class FrozenDatetime(real.datetime, metaclass=FrozenMeta):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    return FrozenDate, FrozenDatetime
+
+
+def sections(html: str) -> dict[str, list[str]]:
+    """Heading -> the singers / table rows / bullets beneath it, as a reader would see them"""
+    ret: dict[str, list[str]] = {}
+    current: list[str] = []
+    for tag in BeautifulSoup(html, "html.parser").find_all(["h1", "h2", "tr", "a", "li", "p"]):
+        text = tag.get_text(" ", strip=True)
+        if tag.name in ("h1", "h2"):
+            current = ret.setdefault(text, [])
+        elif tag.name == "tr" and text:
+            current.append(text)
+        elif tag.name == "a" and tag["href"].startswith("mailto:") and not tag.find_parent("tr"):
+            current.append(text)
+    return ret
+
+
+class EndToEndTestCase(FakeCloudTestCase):
+    secrets = {"monday-api-key": "monday!", "choirgenius-user": "cg-user", "choirgenius-password": "p&ss=wörd"}
+    # 10pm Thursday in New York, though already Friday in UTC (where the app runs)
+    now = real.datetime(2026, 10, 9, 2, 0, tzinfo=real.timezone.utc)
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.route("POST", "api.monday.com/v2", self._monday)
+        self.route("POST", f"{CHOIRGENIUS}/user/login", self._login)
+        self.route("POST", f"{CHOIRGENIUS}/g4datatables_ajax_data_router", self._active_members)
+        for report in ("attendance_grid_report", "attendance_grid_forecast_report"):
+            self.route("GET", f"{CHOIRGENIUS}/report/{report}", self._report_form)
+            self.route("POST", f"{CHOIRGENIUS}/report/{report}", self._report_export)
+        self.route("POST", f"{GRAPH}/v1.0/users/{SENDER}/sendMail", self._send_mail)
+        self.sent: list[dict] = []
+        self.set_time(self.now)
+
+    def set_time(self, now: real.datetime) -> None:
+        date, datetime = _frozen(now)
+        self._patch(patch.multiple(function_app, date=date, datetime=datetime))
+
+    async def run_function(self, name: str, **kwargs) -> None:
+        if name.startswith("trigger_"):
+            kwargs.setdefault("myTimer", TimerRequest(past_due=False))
+        await FUNCTIONS[name].get_user_function()(**kwargs)
+
+    def _monday(self, call: Call):
+        assert call.headers["authorization"] == "monday!"
+        board = {"18414062540": _roster_board, "3767283316": _audition_board}[call.json["variables"]["boardId"]]
+        return {"data": {"boards": [board()]}}
+
+    def _login(self, call: Call):
+        assert call.form == {"name": "cg-user", "pass": "p&ss=wörd", "form_id": "user_login"}, call.form
+        response = web.Response(status=302, headers={"Location": "/dashboard"})
+        response.set_cookie("SESS123", "logged-in", path="/")
+        return response
+
+    def _check_logged_in(self, call: Call) -> None:
+        assert "SESS123=logged-in" in call.headers.get("cookie", ""), "Not logged in"
+
+    def _active_members(self, call: Call):
+        self._check_logged_in(call)
+        assert 'role="member"' in call.form["search[value]"]
+        return {"data": [dict(zip(("whole_name", "primary_email", "voice_part", "uid"), (*m, "1"))) for m in ACTIVE]}
+
+    def _report_form(self, call: Call):
+        self._check_logged_in(call)
+        css_id = f"g4event-{call.url.name.replace('_', '-')}-filter"
+        return f"""<html><form id="other"><input type="hidden" name="form_token" value="wrong"></form>
+            <form id="{css_id}"><div><input type="hidden" name="form_token" value="t&amp;ken">
+            <input type="text" name="ignore" value="me"></div></form></html>"""
+
+    def _report_export(self, call: Call):
+        self._check_logged_in(call)
+        form = call.form
+        assert form["form_token"] == "t&ken" and "ignore" not in form, form
+        if call.url.name == "attendance_grid_report":
+            csv = ACTUAL
+        elif form["event_type[]"] == "50":
+            csv = CONCERTS
+        elif form["range_start[date]"].startswith("11-"):
+            csv = NEXT_CYCLE
+        else:
+            csv = PROJECTED
+        return web.Response(body=csv.encode(), content_type="text/csv", charset="utf-8")
+
+    def _send_mail(self, call: Call):
+        assert call.headers["authorization"] == "Bearer token-for-graph.microsoft.com"
+        self.sent.append(call.json["Message"])
+        return web.Response(status=202)
+
+    def assert_sent(self, subject: str, to: list[str], cc: list[str] = []) -> dict[str, list[str]]:
+        """Asserts exactly one email went out; returns its sections"""
+        self.assertEqual(len(self.sent), 1)
+        return self.assert_message(self.sent[0], subject, to, cc)
+
+    def assert_message(self, message: dict, subject: str, to: list[str], cc: list[str]):
+        self.assertEqual(message["subject"], subject)
+        self.assertEqual([r["emailAddress"]["address"] for r in message["toRecipients"]], to)
+        self.assertEqual([r["emailAddress"]["address"] for r in message.get("ccRecipients", [])], cc)
+        self.assertEqual(message["body"]["contentType"], "html")
+        content = message["body"]["content"]
+        for artifact in (">nan<", ">NaN<", ">None</a>", "<NA>", "Timestamp("):
+            self.assertNotIn(artifact, content)
+        return sections(content)
+
+
+class FunctionRegistrationTests(EndToEndTestCase):
+    def test_every_function_is_indexed_with_its_trigger(self):
+        """An app whose functions fail to index deploys "successfully", and then does nothing"""
+        actual = {}
+        for name, function in FUNCTIONS.items():
+            trigger = function.get_trigger().get_dict_repr()
+            actual[name] = trigger.get("schedule") or (trigger["route"], [str(m) for m in trigger.get("methods", [])])
+
+        def post(route):
+            return (route, ["POST"])
+
+        self.assertEqual(
+            actual,
+            {
+                "debug_time_zone": ("timezone", []),
+                "trigger_attendance_report": "0 0 2 * 9-12,1-5 *",
+                "trigger_projected_attendance_report": "0 0 18 * 9-12,1-5 *",
+                "trigger_consistency_report": "0 0 2 * * *",
+                "trigger_member_nags": "0 30 13 * 9-12,1-5 Tue",
+                "trigger_looking_ahead": "0 0 13 * 9-12,1-5 *",
+                "post_attendance_report": post("attendance_report"),
+                "post_projected_attendance_report": post("projected_attendance_report"),
+                "post_consistency_report": post("consistency_report"),
+                "post_member_nags": post("member_nags"),
+                "post_looking_ahead_report": post("looking_ahead_report"),
+                "post_welcome_emails": post("welcome_emails"),
+            },
+        )
+
+    def test_http_functions_require_a_key(self):
+        for name, function in FUNCTIONS.items():
+            trigger = function.get_trigger().get_dict_repr()
+            if trigger["type"] == "httpTrigger":
+                self.assertEqual(str(trigger["authLevel"]).upper(), "FUNCTION", name)
+
+    async def test_past_due_timers_are_skipped(self):
+        for name in FUNCTIONS:
+            if name.startswith("trigger_"):
+                await self.run_function(name, myTimer=TimerRequest(past_due=True))
+        self.assertEqual(self.calls, [])
+
+
+class ReportTests(EndToEndTestCase):
+    maxDiff = None
+
+    async def test_attendance_report(self):
+        await self.run_function("trigger_attendance_report")
+        report = self.assert_sent("Attendance Report for 2026-10-08", [ATTENDANCE, SENDER, SECTION_LEADERS])
+        self.assertEqual(
+            report,
+            {
+                "This Week (2026-10-08)": [
+                    "Present Absent Late",
+                    "Soprano 1 0 1 0",
+                    "Alto 1 0 1 0",
+                    "Tenor 1 1 0 1",
+                    "Bass 2 1 0 0",
+                    "2 2 1",
+                ],
+                # Zoë's absence from the retreat counts double
+                "Absence details:": ["Sam Soprano AWOL? 2nd", "Zoë Alto Marked 3rd"],
+                "Singers who were late:": ["Tess Tenor"],
+                "This Cycle (2026-09-26 to 2026-10-31)": [],
+                "4 singers have said they'll participate:": [
+                    "October Roster At Risk",
+                    "Soprano 1 1 0",
+                    "Alto 1 1 1",
+                    "Tenor 1 1 0",
+                    "Bass 2 1 0",
+                    "4 1",
+                ],
+                'Plus, 1 others are still listed as "maybe":': ["May Be"],
+                "At risk (3+ projected absences):": ["Projected Total So Far Late", "Zoë Alto 4 3 0"],
+                "Consistency Checks": ["May Be", "Zoë Alto", "May Be"],
+            },
+        )
+
+    async def test_projected_attendance_report(self):
+        self.set_time(real.datetime(2026, 10, 15, 18, 0, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_projected_attendance_report")
+        report = self.assert_sent(
+            "Projected attendance for 2026-10-15", [ATTENDANCE, SENDER, SECTION_LEADERS]
+        )
+        self.assertEqual(
+            report,
+            {
+                "Rehearsal Roster for 2026-10-15": [
+                    "Confirmed Marked Absent Not Marked",
+                    "Soprano 1 0 0 1",
+                    "Alto 1 0 1 0",
+                    "Tenor 1 1 0 0",
+                    "Bass 2 1 0 0",
+                    "2 1 1",
+                ],
+                "Absence Details": [],
+                "Singers who are marked absent:": ["Zoë Alto"],
+                "Singers who are marked partial:": ["Tess Tenor"],
+                "Singers who haven't marked their plans in ChoirGenius:": ["Sam Soprano"],
+            },
+        )
+
+    async def test_consistency_report(self):
+        await self.run_function("trigger_consistency_report")
+        report = self.assert_sent(
+            "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-08 22:00:00 EDT)",
+            [ATTENDANCE, SENDER],
+        )
+        self.assertEqual(
+            {heading: singers for heading, singers in report.items() if singers},
+            {
+                "Audition status 'Accepted', but not in Roster": ["New Comer"],
+                "ChoirGenius 'Active', but not in Roster": ["Mystery Guest"],
+                "On the October roster*, but not 'Active' in CG": ["Sam Soprano"],
+                "Marked themself 'Absent' for all October concerts, but appear on the roster*": ["Zoë Alto"],
+                "Marked themself 'Absent' for some October concerts, but roster status is not 'Partial'": [
+                    "Sam Soprano"
+                ],
+                "Marked themself 'Present' for all October concerts, but roster status is not 'Yes'": ["May Be"],
+                "Roster status is 'Partial', but marked something else for October concerts": ["Tess Tenor"],
+                "Email address mismatch": [
+                    "Monday ChoirGenius",
+                    "Tess Tenor tess@example.com tess@elsewhere.example.com",
+                ],
+                "Voice part mismatch": ["Monday ChoirGenius", "Zoë Alto Alto 1 Soprano 1"],
+            },
+        )
+
+    async def test_member_nags(self):
+        await self.run_function("trigger_member_nags")
+        self.assertEqual(len(self.sent), 2)
+        for message, first, unmarked in zip(
+            self.sent, ("Sam", "Tess"), (["2026-10-08", "2026-10-15", "2026-10-22"], ["2026-10-22"])
+        ):
+            subject = f"{first}, please mark your Cantori attendance"
+            self.assert_message(message, subject, [f"{first.lower()}@example.com"], [ATTENDANCE, SENDER])
+            bullets = BeautifulSoup(message["body"]["content"], "html.parser").select_one("ul").select("li")
+            self.assertEqual([b.get_text() for b in bullets], unmarked)
+
+    async def test_looking_ahead_and_welcome_emails(self):
+        self.set_time(real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_looking_ahead")
+        report, *welcomes = self.sent
+        self.assertEqual(
+            self.assert_message(
+                report, "Looking ahead to December (as of 2026-10-17)", [ATTENDANCE, SENDER, JANARA], []
+            ),
+            {
+                "Looking Ahead to December": [],
+                '1 singers are listed as "Maybe" for December:': ["Sam Soprano"],
+                "2 members are returning for December:": ["May Be", "Rita Returner"],
+                "1 accepted auditionees are on the sidelines this cycle:": ["Join Er"],
+                "Not on the ChoirGenius 'Active' list, yet listed for December*:": [
+                    "Sam Soprano",
+                    "Rita Returner",
+                    "Join Er",
+                ],
+                "FYI": [],
+                "1 current singers aren't listed for December:": ["Zoë Alto"],
+                "The rest (0) are not expected back this season:": [],
+            },
+        )
+
+        expected = [
+            ("Welcome back to Cantori, May!", "may@example.com"),
+            ("Welcome back to Cantori, Rita!", "rita@example.com"),
+            ("Welcome to Cantori, Join!", "join@example.com"),
+        ]
+        self.assertEqual(len(welcomes), len(expected))
+        for message, (subject, to) in zip(welcomes, expected):
+            self.assert_message(message, subject, [to], [ATTENDANCE, SENDER, JANARA])
+            self.assertIn("Our first rehearsal is on <b>Thursday, November 5</b>", message["body"]["content"])
+
+    async def test_post_functions_send_even_when_the_timer_would_not(self):
+        self.set_time(real.datetime(2026, 10, 12, 16, 0, tzinfo=real.timezone.utc))
+        reports = {
+            "attendance_report": ["Attendance Report for 2026-10-08"],
+            "projected_attendance_report": ["Projected attendance for 2026-10-15"],
+            "looking_ahead": [],
+        }
+        for name in reports:
+            await self.run_function(f"trigger_{name}")
+        self.assertEqual(self.sent, [])
+
+        reports["looking_ahead_report"] = ["Looking ahead to December (as of 2026-10-12)"]
+        reports["welcome_emails"] = [
+            "Welcome back to Cantori, May!",
+            "Welcome back to Cantori, Rita!",
+            "Welcome to Cantori, Join!",
+        ]
+        del reports["looking_ahead"]
+        for name, subjects in reports.items():
+            with self.subTest(name=name):
+                self.sent.clear()
+                req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+                await self.run_function(f"post_{name}", req=req)
+                self.assertEqual([m["subject"] for m in self.sent], subjects)
+
+    async def test_errors_are_emailed_to_the_maintainer(self):
+        self.set_time(real.datetime(2027, 5, 1, 2, 0, tzinfo=real.timezone.utc))  # after the last concert
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent("Error generating report", [SENDER])
+
+    async def test_time_zones(self):
+        req = func.HttpRequest("GET", "https://localhost/api/timezone", body=b"")
+        response = await FUNCTIONS["debug_time_zone"].get_user_function()(req)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Current UTC time: 2026-10-09 02:00:00+00:00", response.get_body().decode())
+        self.assertIn("Current NYC time: 2026-10-08 22:00:00-04:00", response.get_body().decode())
