@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import azure.functions as func
 from aiohttp import web
+from azure.functions.http import HttpResponseConverter
 from azure.functions.timer import TimerRequest
 from bs4 import BeautifulSoup
 
@@ -200,7 +201,10 @@ class EndToEndTestCase(FakeCloudTestCase):
     async def run_function(self, name: str, **kwargs) -> None:
         if name.startswith("trigger_"):
             kwargs.setdefault("myTimer", TimerRequest(past_due=False))
-        await FUNCTIONS[name].get_user_function()(**kwargs)
+        result = await FUNCTIONS[name].get_user_function()(**kwargs)
+        if name.startswith("post_"):
+            # Azure answers with a 500 if it can't convert whatever we returned
+            HttpResponseConverter.encode(result, expected_type=None)
 
     def _monday(self, call: Call):
         assert call.headers["authorization"] == "monday!"
