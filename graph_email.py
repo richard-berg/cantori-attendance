@@ -16,19 +16,19 @@ async def send_email(email: Email):
     async with DefaultAzureCredential() as credential:
         client = GraphServiceClient(credentials=credential, scopes=MSGRAPH_SCOPES)
 
-    to_recipients = [Recipient(email_address=EmailAddress(address=a)) for a in email.to]
-    cc_recipients = [Recipient(email_address=EmailAddress(address=a)) for a in email.cc]
+        to_recipients = [Recipient(email_address=EmailAddress(address=a)) for a in email.to]
+        cc_recipients = [Recipient(email_address=EmailAddress(address=a)) for a in email.cc]
 
-    request_body = SendMailPostRequestBody(
-        message=Message(
-            subject=email.subject,
-            body=ItemBody(
-                content_type=BodyType.Html,
-                content=email.body,
+        request_body = SendMailPostRequestBody(
+            message=Message(
+                subject=email.subject,
+                body=ItemBody(
+                    content_type=BodyType.Html,
+                    content=email.body,
+                ),
+                to_recipients=to_recipients,
+                cc_recipients=cc_recipients,
             ),
-            to_recipients=to_recipients,
-            cc_recipients=cc_recipients,
-        ),
-    )
+        )
 
-    await client.users.by_user_id("richard.berg@cantorinewyork.com").send_mail.post(request_body)
+        await client.users.by_user_id("richard.berg@cantorinewyork.com").send_mail.post(request_body)
