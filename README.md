@@ -34,7 +34,7 @@ a welcome email. Nothing is sent during the last cycle of the season.
     .venv/Scripts/python.exe -m unittest
 
 Dependencies are deliberately unpinned, so run the tests against the latest versions
-before deploying: `pip install --upgrade --upgrade-strategy eager -r requirements.txt`.
+before deploying: `pip install --upgrade --upgrade-strategy eager -r requirements-dev.txt`.
 
 `test_end_to_end.py` runs every deployed function using the real libraries, redirecting
 their network traffic to a local fake of Monday.com, ChoirGenius, Key Vault, managed
