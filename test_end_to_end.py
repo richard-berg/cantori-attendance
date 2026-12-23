@@ -5,6 +5,7 @@ These are the tests to trust when upgrading Python or any dependency.
 
 import datetime as real
 import json
+import os
 import sys
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,7 @@ from bs4 import BeautifulSoup
 
 import function_app
 from fake_cloud import Call, FakeCloudTestCase
+from graph_email import REDIRECT_SETTING
 
 CHOIRGENIUS = "cantori.choirgenius.com"
 GRAPH = "graph.microsoft.com"
@@ -185,11 +187,15 @@ class EndToEndTestCase(FakeCloudTestCase):
             self.route("POST", f"{CHOIRGENIUS}/report/{report}", self._report_export)
         self.route("POST", f"{GRAPH}/v1.0/users/{SENDER}/sendMail", self._send_mail)
         self.sent: list[dict] = []
+        self.redirect_emails_to("")
         self.set_time(self.now)
 
     def set_time(self, now: real.datetime) -> None:
         date, datetime = _frozen(now)
         self._patch(patch.multiple(function_app, date=date, datetime=datetime))
+
+    def redirect_emails_to(self, address: str) -> None:
+        self._patch(patch.dict(os.environ, {REDIRECT_SETTING: address}))
 
     async def run_function(self, name: str, **kwargs) -> None:
         if name.startswith("trigger_"):
@@ -466,6 +472,27 @@ class ReportTests(EndToEndTestCase):
                 req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
                 await self.run_function(f"post_{name}", req=req)
                 self.assertEqual([m["subject"] for m in self.sent], subjects)
+
+    async def test_redirect_setting_overrides_all_recipients(self):
+        self.redirect_emails_to("operator@example.com")
+        self.set_time(real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_attendance_report")
+        for name in FUNCTIONS:
+            if name.startswith("post_"):
+                req = func.HttpRequest("POST", "https://localhost/api", body=b"")
+                await self.run_function(name, req=req)
+
+        self.assertGreaterEqual(len(self.sent), 9)
+        for message in self.sent:
+            self.assertEqual(message["toRecipients"], [{"emailAddress": {"address": "operator@example.com"}}])
+            self.assertFalse(message.get("ccRecipients"))
+        subjects = [m["subject"] for m in self.sent]
+        self.assertIn(
+            f"[To: may@example.com; Cc: {ATTENDANCE}, {SENDER}, {JANARA}] Welcome back to Cantori, May!", subjects
+        )
+        self.assertIn(
+            f"[To: {ATTENDANCE}, {SENDER}, {SECTION_LEADERS}] Attendance Report for 2026-10-08", subjects
+        )
 
     async def test_errors_are_emailed_to_the_maintainer(self):
         self.set_time(real.datetime(2027, 5, 1, 2, 0, tzinfo=real.timezone.utc))  # after the last concert

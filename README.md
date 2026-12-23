@@ -29,6 +29,17 @@ singers who aren't active in ChoirGenius, and likely departures. On the second
 send date, returning members and auditionees joining the next cycle each receive
 a welcome email. Nothing is sent during the last cycle of the season.
 
+## Redirecting all email to one person
+
+Set the `REDIRECT_ALL_EMAIL_TO` app setting to an email address, and every email the app
+sends goes only to that address. The intended recipients are shown in the subject. This
+applies to both the timers and the `post_*` HTTP functions, so it's a safe way to try out
+a deployment. Real recipients get nothing while it's set.
+
+    az functionapp config appsettings set -g cantoriattendance -n <app> --settings REDIRECT_ALL_EMAIL_TO=you@example.com
+
+To go back to normal, delete the setting or make it blank.
+
 ## Testing & upgrades
 
     .venv/Scripts/python.exe -m unittest
