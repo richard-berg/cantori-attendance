@@ -66,8 +66,9 @@ async def trigger_attendance_report(myTimer: func.TimerRequest) -> None:
 
 
 @app.route(route="attendance_report", methods=[func.HttpMethod.POST])
-async def post_attendance_report(req: func.HttpRequest):
+async def post_attendance_report(req: func.HttpRequest) -> func.HttpResponse:
     await send_attendance_report(force=True)
+    return func.HttpResponse("Done")
 
 
 async def send_attendance_report(force: bool = False):
@@ -114,8 +115,9 @@ async def trigger_projected_attendance_report(myTimer: func.TimerRequest) -> Non
 
 
 @app.route(route="projected_attendance_report", methods=[func.HttpMethod.POST])
-async def post_projected_attendance_report(req: func.HttpRequest):
+async def post_projected_attendance_report(req: func.HttpRequest) -> func.HttpResponse:
     await send_projected_attendance_report(force=True)
+    return func.HttpResponse("Done")
 
 
 async def send_projected_attendance_report(force: bool = False):
@@ -155,8 +157,9 @@ async def trigger_consistency_report(myTimer: func.TimerRequest) -> None:
 
 
 @app.route(route="consistency_report", methods=[func.HttpMethod.POST])
-async def post_consistency_report(req: func.HttpRequest):
+async def post_consistency_report(req: func.HttpRequest) -> func.HttpResponse:
     await send_consistency_report(force=True)
+    return func.HttpResponse("Done")
 
 
 async def send_consistency_report(force: bool = False):
@@ -198,8 +201,9 @@ async def trigger_member_nags(myTimer: func.TimerRequest) -> None:
 
 
 @app.route(route="member_nags", methods=[func.HttpMethod.POST])
-async def post_member_nags(req: func.HttpRequest):
+async def post_member_nags(req: func.HttpRequest) -> func.HttpResponse:
     await send_member_nags(force=True)
+    return func.HttpResponse("Done")
 
 
 async def send_member_nags(force: bool = False):
@@ -239,13 +243,15 @@ async def trigger_looking_ahead(myTimer: func.TimerRequest) -> None:
 
 
 @app.route(route="looking_ahead_report", methods=[func.HttpMethod.POST])
-async def post_looking_ahead_report(req: func.HttpRequest):
+async def post_looking_ahead_report(req: func.HttpRequest) -> func.HttpResponse:
     await send_looking_ahead_report(force=True)
+    return func.HttpResponse("Done")
 
 
 @app.route(route="welcome_emails", methods=[func.HttpMethod.POST])
-async def post_welcome_emails(req: func.HttpRequest):
+async def post_welcome_emails(req: func.HttpRequest) -> func.HttpResponse:
     await send_welcome_emails(force=True)
+    return func.HttpResponse("Done")
 
 
 async def send_looking_ahead_report(force: bool = False):
