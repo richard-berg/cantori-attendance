@@ -52,9 +52,14 @@ class _Groups:
     not_in_cg: pandas.Series
 
 
+def _later_concerts_this_season(roster: pandas.DataFrame, cycle_to: date) -> List[date]:
+    end_year = cycle_to.year + 1 if cycle_to.month >= 7 else cycle_to.year
+    season_end = date(end_year, 6, 30)
+    return [c for c in roster.columns if isinstance(c, date) and cycle_to < c <= season_end]
+
+
 def next_concert_cycle(roster: pandas.DataFrame, cycle_to: date) -> Optional[date]:
-    later = [c for c in roster.columns if isinstance(c, date) and c > cycle_to]
-    return min(later) if later else None
+    return min(_later_concerts_this_season(roster, cycle_to), default=None)
 
 
 def looking_ahead_send_dates(cycle_first_rehearsal: date, cycle_to: date) -> Tuple[date, date]:
@@ -176,7 +181,7 @@ def _classify(join: pandas.DataFrame, data: LookingAheadData) -> _Groups:
     singing_next = join[data.next_cycle_to].isin(SINGING_STATES)
     maybe_next = join[data.next_cycle_to].isin(MAYBE_STATES)
 
-    future_cycles = [c for c in join.columns if isinstance(c, date) and c > data.cycle_to]
+    future_cycles = _later_concerts_this_season(join, data.cycle_to)
     expected_later = join[future_cycles].isin(SINGING_STATES + MAYBE_STATES).any(axis=1)
 
     sidelined_auditionees = accepted & ~singing_now
