@@ -17,6 +17,8 @@ from looking_ahead_report import (
 CYCLE_TO = date(2026, 10, 31)
 NEXT_CYCLE_TO = date(2026, 12, 20)
 LATER_CYCLE_TO = date(2027, 3, 14)
+SEASON_END = date(2027, 6, 30)
+NEXT_SEASON_START = date(2027, 7, 1)
 FIRST_REHEARSAL = date(2026, 9, 3)
 MIDPOINT = date(2026, 10, 2)
 FINAL = date(2026, 10, 17)
@@ -88,6 +90,19 @@ class LookingAheadScheduleTests(TestCase):
         self.assertEqual(next_concert_cycle(roster, NEXT_CYCLE_TO), LATER_CYCLE_TO)
         self.assertIsNone(next_concert_cycle(roster, LATER_CYCLE_TO))
 
+    def test_next_concert_cycle_stays_in_the_current_season(self):
+        roster = _data().roster
+        roster[NEXT_SEASON_START] = "Yes"
+        self.assertEqual(next_concert_cycle(roster, NEXT_CYCLE_TO), LATER_CYCLE_TO)
+        self.assertIsNone(next_concert_cycle(roster, LATER_CYCLE_TO))
+
+    def test_june_30_is_in_the_season_but_july_1_is_not(self):
+        roster = _data().roster
+        roster[NEXT_SEASON_START] = "Yes"
+        roster[SEASON_END] = "Yes"
+        self.assertEqual(next_concert_cycle(roster, LATER_CYCLE_TO), SEASON_END)
+        self.assertIsNone(next_concert_cycle(roster, SEASON_END))
+
     def test_report_only_worth_sending_on_send_dates(self):
         for today, expected in (
             (MIDPOINT, True),
@@ -124,6 +139,17 @@ class LookingAheadReportTests(TestCase):
         self.assertEqual(_names_after(soup, "current singers aren't listed"), ["Departing Singer"])
         self.assertEqual(_names_after(soup, "not expected back this season"), ["Gone Singer"])
         self.assertIn(f"will be emailed a welcome note on {FINAL}", email.body)
+
+    def test_gone_only_considers_plans_through_june_30(self):
+        data = _data()
+        roster = data.roster
+        roster.loc[roster.Name == "Gone Singer", NEXT_SEASON_START] = "Yes"
+        roster.loc[roster.Name == "Later Singer", LATER_CYCLE_TO] = "No"
+        roster.loc[roster.Name == "Later Singer", SEASON_END] = "Yes"
+
+        email, _ = generate_looking_ahead_report(data)
+        soup = BeautifulSoup(email.body, "html.parser")
+        self.assertEqual(_names_after(soup, "not expected back this season"), ["Gone Singer"])
 
     def test_welcome_note_on_final_date(self):
         email, _ = generate_looking_ahead_report(_data(FINAL))
