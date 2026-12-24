@@ -84,6 +84,36 @@ class PreviewReportTests(IsolatedAsyncioTestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), first.body)
             send.assert_not_awaited()
 
+    async def test_empty_welcome_emails_leave_preview_files_unchanged(self):
+        welcome = Email("Welcome", "<body>Welcome</body>", ("member@example.com",))
+        warning = "Nothing to preview; any previous preview file is stale."
+
+        for scenario, worth_sending in (("no eligible members", True), ("final cycle", False)):
+            with (
+                self.subTest(scenario=scenario),
+                TemporaryDirectory() as directory,
+                patch.object(preview_report, "OUTPUT_DIR", Path(directory)),
+                patch.object(preview_report, "build_welcome_emails", new_callable=AsyncMock) as build,
+                patch.object(function_app, "send_email", new_callable=AsyncMock) as send,
+            ):
+                build.side_effect = [([], worth_sending), ([welcome], True), ([], worth_sending)]
+                with patch("builtins.print") as output:
+                    self.assertIsNone(await preview_report.preview_report("welcome_emails"))
+                    output.assert_called_once_with(warning)
+                self.assertEqual(list(Path(directory).glob("*.html")), [])
+
+                path = await preview_report.preview_report("welcome_emails")
+                self.assertEqual(path, Path(directory) / "welcome_emails.html")
+                previous = path.read_bytes()
+                self.assertEqual(previous, welcome.body.encode("utf-8"))
+
+                with patch("builtins.print") as output:
+                    self.assertIsNone(await preview_report.preview_report("welcome_emails"))
+                    output.assert_called_once_with(warning)
+                self.assertEqual(list(Path(directory).glob("*.html")), [path])
+                self.assertEqual(path.read_bytes(), previous)
+                send.assert_not_awaited()
+
     async def test_no_looking_ahead_report_in_final_cycle(self):
         with TemporaryDirectory() as directory, patch.object(
             preview_report, "OUTPUT_DIR", Path(directory)
