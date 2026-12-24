@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Tuple
+from typing import Optional, Tuple
 import pandas
 from report_utils import (
     ATTENDANCE_EMAILS,
@@ -17,14 +17,19 @@ def generate_projected_attendance_report(
     roster: pandas.DataFrame,
     today: date,
     cycle_to: date,
-) -> Tuple[Email, bool]:
-    """Returns: Email, worth_sending"""
+) -> Tuple[Optional[Email], bool]:
+    """Return the next rehearsal email and whether it is due today, or (None, False) if none remain."""
 
+    next_rehearsal = min(
+        (c for c in projected_attendance.columns if isinstance(c, date) and c >= today),
+        default=None,
+    )
+    if next_rehearsal is None:
+        return None, False
+
+    worth_sending = next_rehearsal == today
     join = roster.merge(projected_attendance, on="Name", how="outer", indicator="projected")
     join = _fill_and_sort(join)
-
-    next_rehearsal = min(c for c in projected_attendance.columns if isinstance(c, date) and c >= today)
-    worth_sending = next_rehearsal == today
 
     singing_this_cycle = join[cycle_to].isin(SINGING_STATES)
 

@@ -123,13 +123,13 @@ async def post_projected_attendance_report(req: func.HttpRequest) -> func.HttpRe
 async def send_projected_attendance_report(force: bool = False):
     try:
         email, worth_sending = await build_projected_attendance_report()
-        if worth_sending or force:
+        if email is not None and (worth_sending or force):
             await send_email(email)
     except CantoriError as e:
         await send_email(Email("Error generating report", str(e), ERROR_EMAILS))
 
 
-async def build_projected_attendance_report() -> Tuple[Email, bool]:
+async def build_projected_attendance_report() -> Tuple[Optional[Email], bool]:
     roster = await get_roster()
 
     current_nyc_time = datetime.now(ZoneInfo("America/New_York"))

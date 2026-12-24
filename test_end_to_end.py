@@ -198,13 +198,14 @@ class EndToEndTestCase(FakeCloudTestCase):
     def redirect_emails_to(self, address: str) -> None:
         self._patch(patch.dict(os.environ, {REDIRECT_SETTING: address}))
 
-    async def run_function(self, name: str, **kwargs) -> None:
+    async def run_function(self, name: str, **kwargs) -> func.HttpResponse | None:
         if name.startswith("trigger_"):
             kwargs.setdefault("myTimer", TimerRequest(past_due=False))
         result = await FUNCTIONS[name].get_user_function()(**kwargs)
         if name.startswith("post_"):
             # Azure answers with a 500 if it can't convert whatever we returned
             HttpResponseConverter.encode(result, expected_type=None)
+        return result
 
     def _monday(self, call: Call):
         assert call.headers["authorization"] == "monday!"
@@ -380,6 +381,28 @@ class ReportTests(EndToEndTestCase):
                 "Singers who haven't marked their plans in ChoirGenius:": ["Sam Soprano"],
             },
         )
+
+    async def test_projected_attendance_timer_after_last_rehearsal(self):
+        self.set_time(real.datetime(2026, 10, 23, 18, 0, tzinfo=real.timezone.utc))
+        self.assertIsNone(await self.run_function("trigger_projected_attendance_report"))
+        self.assertEqual(self.sent, [])
+
+    async def test_projected_attendance_timer_on_concert_day(self):
+        self.set_time(real.datetime(2026, 10, 31, 18, 0, tzinfo=real.timezone.utc))
+        self.assertIsNone(await self.run_function("trigger_projected_attendance_report"))
+        self.assertEqual(self.sent, [])
+
+    async def test_projected_attendance_post_without_upcoming_rehearsal(self):
+        self.set_time(real.datetime(2026, 10, 23, 18, 0, tzinfo=real.timezone.utc))
+        req = func.HttpRequest("POST", "https://localhost/api/projected_attendance_report", body=b"")
+        response = await self.run_function("post_projected_attendance_report", req=req)
+        self.assertIsNotNone(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sent, [])
+
+    async def test_projected_attendance_without_upcoming_rehearsal_has_no_preview(self):
+        self.set_time(real.datetime(2026, 10, 23, 18, 0, tzinfo=real.timezone.utc))
+        self.assertEqual(await function_app.build_projected_attendance_report(), (None, False))
 
     async def test_consistency_report(self):
         await self.run_function("trigger_consistency_report")
