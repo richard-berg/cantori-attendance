@@ -9,6 +9,7 @@ from report_utils import (
     Email,
     _action_item,
     _fill_and_sort,
+    _merge_roster_and_projections,
     _table,
     _wrap_body,
     emphasize_absences,
@@ -96,7 +97,7 @@ def generate_attendance_report(
         projected_attendance[future_rehearsals], projected_attendance.attrs.get(EVENT_WEIGHTS, {})
     )
 
-    join = roster.merge(projected_attendance, on="Name", how="outer", indicator="projected")
+    join = _merge_roster_and_projections(roster, projected_attendance)
     join = join.merge(
         actual_attendance, on="Name", how="outer", indicator="actual", suffixes=("_projected", "_actual")
     )
@@ -104,8 +105,8 @@ def generate_attendance_report(
 
     join["Absences_total"] = join.Absences_actual + join.Absences_projected
 
-    singing_this_cycle = join[cycle_to].isin(SINGING_STATES)
-    maybe_this_cycle = join[cycle_to].isin(MAYBE_STATES)
+    singing_this_cycle = join[f"{cycle_to}_roster"].isin(SINGING_STATES)
+    maybe_this_cycle = join[f"{cycle_to}_roster"].isin(MAYBE_STATES)
 
     attended_at_least_one = join.Attended > 0
 
