@@ -86,6 +86,41 @@ class ConcertDayRehearsalTests(TestCase):
         )
         self.assertNotIn("Ellis", email.body)
 
+    def test_missing_forecast_row_is_not_an_unmarked_plan(self):
+        self.roster.loc[len(self.roster)] = {
+            "Name": "Missing Tenor",
+            self.concert: "Yes",
+            "Voice Part": "Tenor",
+            "sort_key": 3,
+            "color": "green",
+            "Email": "tenor@example.com",
+            "Chorus Emails": "Yes",
+        }
+        rehearsal = self.concert - timedelta(days=2)
+        self.projected[rehearsal] = pandas.array([None, 0.5, 0, 1, None], dtype="Float64")
+
+        for today in (rehearsal - timedelta(days=1), rehearsal):
+            with self.subTest(today=today):
+                args = (self.projected, self.roster, today, self.concert)
+                email, due = generate_projected_attendance_report(*args)
+                self.assertEqual(generate_projected_attendance_report(*args), (email, due))
+                self.assertEqual(due, today == rehearsal)
+                self.assertEqual(email.subject, f"Projected attendance for {rehearsal}")
+                self.assertEqual((email.to, email.cc), (self.recipients, ()))
+                soup = BeautifulSoup(email.body, "html.parser")
+                self.assertEqual(
+                    [row.get_text(" ", strip=True) for row in soup.select("tbody tr, tfoot tr")],
+                    ["Soprano 1 0 1", "Alto 1 1 0", "Tenor 0 0 0", "2 1 1"],
+                )
+                self.assertEqual(
+                    {h.get_text(): h.find_next("p").get_text(strip=True) for h in soup.find_all("h2")},
+                    {
+                        "Singers who are marked absent:": "Casey",
+                        "Singers who are marked partial:": "Blair",
+                        "Singers who haven't marked their plans in ChoirGenius:": "Alex",
+                    },
+                )
+
     def test_actual_rehearsal_on_concert_day(self):
         args = (self.actual, self.projected, self.roster, self.concert, self.previous, self.concert)
         email, due = generate_attendance_report(*args)
