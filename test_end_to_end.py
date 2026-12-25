@@ -5,6 +5,7 @@ These are the tests to trust when upgrading Python or any dependency.
 
 import datetime as real
 import json
+import logging
 import os
 import sys
 from unittest import skipIf
@@ -17,6 +18,7 @@ from azure.functions.timer import TimerRequest
 from bs4 import BeautifulSoup
 
 import function_app
+import monday
 from fake_cloud import Call, FakeCloudTestCase
 from graph_email import REDIRECT_SETTING
 
@@ -321,6 +323,70 @@ class FunctionRegistrationTests(EndToEndTestCase):
             if name.startswith("trigger_"):
                 await self.run_function(name, myTimer=TimerRequest(past_due=True))
         self.assertEqual(self.calls, [])
+
+
+class MondayResponseTests(EndToEndTestCase):
+    now = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
+    staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.staff))
+        self._patch(patch("looking_ahead_report.WELCOME_CC", self.staff))
+
+    async def _assert_board_failure(self, board_id: str, status: int, marker: str, name: str) -> None:
+        failure_served = False
+
+        def reply(call: Call):
+            nonlocal failure_served
+            payload = self._monday(call)
+            if call.json["variables"]["boardId"] != board_id:
+                return payload
+            payload["data"]["boards"][0]["name"] = marker
+            if status == 200:
+                payload["errors"] = [{"message": marker}]
+            else:
+                payload["message"] = marker
+            response = web.json_response(payload, status=status)
+            failure_served = True
+            return response
+
+        self.route("POST", "api.monday.com/v2", reply)
+        req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+        with self.assertLogs(level="DEBUG") as logs:
+            # Allow the application to reject the response without logging anything.
+            logging.debug("Testing %s with a failed Monday query", name)
+            with self.assertRaises(Exception) as failure:
+                await self.run_function(f"post_{name}", req=req)
+        self.assertTrue(failure_served, "The function failed before reaching the injected board response")
+        self.assertNotIn(marker, str(failure.exception))
+        self.assertFalse(any(marker in line for line in logs.output), "Monday payload logged")
+        self.assertEqual(len(self.calls_to(GRAPH)), 0)
+
+    async def test_failed_queries_block_reports_and_welcomes(self):
+        for board_id in (monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID):
+            for status, marker in ((200, "synthetic-graphql-detail-8b21"), (503, "synthetic-http-detail-32c0")):
+                for name in ("looking_ahead_report", "welcome_emails"):
+                    with self.subTest(board=board_id, status=status, function=name):
+                        await self._assert_board_failure(board_id, status, marker, name)
+
+    async def test_complete_boards_with_empty_errors(self):
+        def complete(call: Call):
+            return {**self._monday(call), "errors": []}
+
+        self.route("POST", "api.monday.com/v2", complete)
+        await self.run_function("trigger_looking_ahead")
+
+        self.assertEqual(len(self.sent), 4)
+        staff = list(self.staff)
+        self.assert_message(self.sent[0], "Looking ahead to December (as of 2026-10-17)", staff, [])
+        welcomes = [
+            ("Welcome back to Cantori, May!", "may@example.com"),
+            ("Welcome back to Cantori, Rita!", "rita@example.com"),
+            ("Welcome to Cantori, Join!", "join@example.com"),
+        ]
+        for message, (subject, to) in zip(self.sent[1:], welcomes, strict=True):
+            self.assert_message(message, subject, [to], staff)
 
 
 class ReportTests(EndToEndTestCase):
