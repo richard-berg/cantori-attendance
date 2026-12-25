@@ -6,6 +6,7 @@ from report_utils import (
     SINGING_STATES,
     Email,
     _fill_and_sort,
+    _merge_roster_and_projections,
     _projected_absence_details,
     _wrap_body,
     format_subtotals_table,
@@ -28,10 +29,10 @@ def generate_projected_attendance_report(
         return None, False
 
     worth_sending = next_rehearsal == today
-    join = roster.merge(projected_attendance, on="Name", how="outer", indicator="projected")
+    join = _merge_roster_and_projections(roster, projected_attendance)
     join = _fill_and_sort(join)
 
-    singing_this_cycle = join[cycle_to].isin(SINGING_STATES)
+    singing_this_cycle = join[f"{cycle_to}_roster"].isin(SINGING_STATES)
 
     confirmed = join[next_rehearsal] > 0
     marked_absent = join[next_rehearsal] == 0

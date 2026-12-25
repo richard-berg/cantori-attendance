@@ -143,6 +143,16 @@ def format_subtotals_table(df: pandas.DataFrame, indicators: dict[str, pandas.Se
     return _table(df, columns=display_cols, headers=True, totals=True)
 
 
+def _merge_roster_and_projections(
+    roster: pandas.DataFrame, projected_attendance: pandas.DataFrame
+) -> pandas.DataFrame:
+    # Reserve date keys for rehearsal marks, even when a concert falls on the same day.
+    concerts = {c: f"{c}_roster" for c in roster.columns if isinstance(c, date)}
+    return roster.rename(columns=concerts).merge(
+        projected_attendance, on="Name", how="outer", indicator="projected"
+    )
+
+
 def _fill_and_sort(df: pandas.DataFrame) -> pandas.DataFrame:
     """
     Fill: df has been joined against ChoirGenius, which may not be 1:1, so we

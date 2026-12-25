@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from unittest import TestCase
+from unittest.mock import patch
 
 import pandas
 from bs4 import BeautifulSoup
@@ -8,6 +9,109 @@ from attendance_report import generate_attendance_report
 from choirgenius import EVENT_WEIGHTS, RETREAT_WEIGHT, ChoirGenius
 from consistency_report import generate_consistency_report
 from projected_report import generate_projected_attendance_report
+
+
+class ConcertDayRehearsalTests(TestCase):
+    def setUp(self):
+        self.recipients = ("attendance@example.com", "director@example.com", "leaders@example.com")
+        self.enterContext(patch("attendance_report.ATTENDANCE_EMAILS", self.recipients))
+        self.enterContext(patch("projected_report.ATTENDANCE_EMAILS", self.recipients))
+
+        self.previous = date(2026, 10, 24)
+        self.concert = date(2026, 10, 31)  # Saturday, so the Thursday schedule doesn't apply
+        names = ["Alex", "Blair", "Casey", "Drew", "Ellis"]
+        self.roster = pandas.DataFrame(
+            {
+                "Name": names,
+                # Alex is partial for the concert, Casey for the rehearsal.
+                self.concert: ["Partial", "Yes", "Yes", "Yes", "No"],
+                "Voice Part": ["Soprano", "Soprano", "Alto", "Alto", "Alto"],
+                "sort_key": [1, 1, 2, 2, 2],
+                "color": ["red", "red", "blue", "blue", "blue"],
+                "Email": [f"{name}@example.com" for name in names],
+                "Chorus Emails": ["Yes", "Yes", "Yes", "Yes", "No"],
+            }
+        )
+        self.projected = pandas.DataFrame(
+            {
+                "Name": names,
+                self.previous: [1, 0, 1, 1, 1],
+                self.concert: pandas.array([1, 0, 0.5, None, 1], dtype="Float64"),
+            }
+        )
+        # Alex confirmed but missed rehearsal. Drew attended without marking plans.
+        self.actual = pandas.DataFrame(
+            {"Name": names, self.previous: [1, 0, 1, 1, 1], self.concert: [0, 0, 0.5, 1, 1]}
+        )
+        self.actual.attrs[EVENT_WEIGHTS] = {self.previous: RETREAT_WEIGHT}
+
+    def test_projected_rehearsal_on_concert_day(self):
+        args = (self.projected, self.roster, self.concert, self.concert)
+        email, due = generate_projected_attendance_report(*args)
+        self.assertTrue(due)
+        self.assertEqual(generate_projected_attendance_report(*args), (email, due))
+        self.assertEqual((email.to, email.cc), (self.recipients, ()))
+        soup = BeautifulSoup(email.body, "html.parser")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in soup.select("tbody tr, tfoot tr")],
+            ["Soprano 1 1 0", "Alto 1 0 1", "2 1 1"],
+        )
+        self.assertEqual(
+            {h.get_text(): h.find_next("p").get_text(strip=True) for h in soup.find_all("h2")},
+            {
+                "Singers who are marked absent:": "Blair",
+                "Singers who are marked partial:": "Casey",
+                "Singers who haven't marked their plans in ChoirGenius:": "Drew",
+            },
+        )
+        self.assertNotIn("Ellis", email.body)
+
+    def test_actual_rehearsal_on_concert_day(self):
+        args = (self.actual, self.projected, self.roster, self.concert, self.previous, self.concert)
+        email, due = generate_attendance_report(*args)
+        self.assertTrue(due)
+        self.assertEqual(generate_attendance_report(*args), (email, due))
+        self.assertEqual((email.to, email.cc), (self.recipients, ()))
+        soup = BeautifulSoup(email.body, "html.parser")
+        weekly = soup.find("h1", string=f"This Week ({self.concert})").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in weekly.select("tbody tr, tfoot tr")],
+            ["Soprano 0 2 0", "Alto 2 0 1", "2 2 1"],
+        )
+        details = soup.find("h2", string="Absence details:").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in details.select("tbody tr")],
+            ["Alex AWOL?", "Blair Marked 3rd"],
+        )
+        late = soup.find("h2", string="Singers who were late:")
+        self.assertEqual(late.find_next("p").get_text(strip=True), "Casey")
+        cycle = soup.find("h1", string=f"This Cycle ({self.previous} to {self.concert})").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in cycle.select("tbody tr, tfoot tr")],
+            ["Soprano 2 1", "Alto 2 0", "4 1"],
+        )
+
+    def test_concert_day_rehearsal_still_upcoming(self):
+        today = date(2026, 10, 30)
+        forecast_args = (self.projected, self.roster, today, self.concert)
+        forecast, forecast_due = generate_projected_attendance_report(*forecast_args)
+        self.assertFalse(forecast_due)
+        self.assertEqual(generate_projected_attendance_report(*forecast_args), (forecast, forecast_due))
+        self.assertEqual((forecast.to, forecast.cc), (self.recipients, ()))
+        self.assertEqual(forecast.subject, f"Projected attendance for {self.concert}")
+
+        actual = self.actual.drop(columns=[self.concert])
+        args = (actual, self.projected, self.roster, today, self.previous, self.concert)
+        email, due = generate_attendance_report(*args)
+        self.assertFalse(due)
+        self.assertEqual(generate_attendance_report(*args), (email, due))
+        self.assertEqual((email.to, email.cc), (self.recipients, ()))
+        self.assertEqual(email.subject, f"Attendance Report for {self.previous}")
+        soup = BeautifulSoup(email.body, "html.parser")
+        risk = soup.find("h2", string="At risk (3+ projected absences):").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in risk.select("tbody tr")], ["Blair 3 2 0"]
+        )
 
 
 class PartialAttendanceTests(TestCase):
