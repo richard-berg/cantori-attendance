@@ -430,6 +430,44 @@ class ReportTests(EndToEndTestCase):
             },
         )
 
+    async def test_clean_consistency_report_only_sends_on_post(self):
+        recipients = ("attendance@example.com", "maintainer@example.com")
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
+        roster = [
+            ("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes"),
+            ("Tess Tenor", "Tenor 1", "Partial", "Yes", "Yes", "Yes"),
+        ]
+        self._patch(
+            patch.multiple(
+                __name__,
+                ROSTER=roster,
+                AUDITIONS=[(name, "2026-27", "Accepted") for name, *_ in roster],
+                ACTIVE=[(name, _email(name), part) for name, part, *_ in roster],
+                CONCERTS=(
+                    "Forecast\r,Concert,Concert\r,10-30-2026,10-31-2026\r"
+                    "Ben Bass,1,1\r"
+                    "Tess Tenor,1,0\r"
+                ),
+            )
+        )
+
+        for _ in range(2):
+            await self.run_function("trigger_consistency_report")
+            self.assertEqual(self.sent, [])
+
+        req = func.HttpRequest("POST", "https://localhost/api/consistency_report", body=b"")
+        response = await self.run_function("post_consistency_report", req=req)
+        self.assertIsNotNone(response)
+        self.assertEqual(response.status_code, 200)
+        report = self.assert_sent(
+            "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-08 22:00:00 EDT)",
+            list(recipients),
+            [],
+        )
+        self.assertIn("Email address mismatch", report)
+        self.assertIn("Voice part mismatch", report)
+        self.assertFalse(any(report.values()), report)
+
     async def test_member_nags(self):
         await self.run_function("trigger_member_nags")
         self.assertEqual(len(self.sent), 2)
