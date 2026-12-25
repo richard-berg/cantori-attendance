@@ -532,3 +532,72 @@ class ReportTests(EndToEndTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Current UTC time: 2026-10-09 02:00:00+00:00", response.get_body().decode())
         self.assertIn("Current NYC time: 2026-10-08 22:00:00-04:00", response.get_body().decode())
+
+
+class TimerRedirectTests(EndToEndTestCase):
+    redirect = "operator@example.com"
+    whitespace = " \t "
+    maintainer = "maintainer@example.com"
+    attendance_to = ("attendance@example.com", maintainer, "sectionleaders@example.com")
+    looking_ahead_to = ("attendance@example.com", maintainer, "coordinator@example.com")
+    final_send = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
+    after_season = real.datetime(2027, 5, 1, 2, 0, tzinfo=real.timezone.utc)
+    welcomes = (
+        ("Welcome back to Cantori, May!", "may@example.com"),
+        ("Welcome back to Cantori, Rita!", "rita@example.com"),
+        ("Welcome to Cantori, Join!", "join@example.com"),
+    )
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        # Use synthetic staff addresses in both the Graph payloads and redirect annotations.
+        self._patch(patch("attendance_report.ATTENDANCE_EMAILS", self.attendance_to))
+        self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.looking_ahead_to))
+        self._patch(patch("looking_ahead_report.WELCOME_CC", self.looking_ahead_to))
+        self._patch(patch.object(function_app, "ERROR_EMAILS", (self.maintainer,)))
+
+    async def test_redirect_due_attendance_timer(self):
+        self.redirect_emails_to(self.redirect)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent(f"[To: {', '.join(self.attendance_to)}] Attendance Report for 2026-10-08", [self.redirect])
+
+    async def test_whitespace_redirect_due_attendance_timer(self):
+        self.redirect_emails_to(self.whitespace)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent("Attendance Report for 2026-10-08", list(self.attendance_to))
+
+    async def test_redirect_final_looking_ahead_timer(self):
+        self.redirect_emails_to(self.redirect)
+        self.set_time(self.final_send)
+        await self.run_function("trigger_looking_ahead")
+
+        staff = ", ".join(self.looking_ahead_to)
+        self.assertEqual(len(self.sent), 4)
+        self.assert_message(
+            self.sent[0], f"[To: {staff}] Looking ahead to December (as of 2026-10-17)", [self.redirect], []
+        )
+        for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
+            self.assert_message(message, f"[To: {to}; Cc: {staff}] {subject}", [self.redirect], [])
+
+    async def test_whitespace_redirect_final_looking_ahead_timer(self):
+        self.redirect_emails_to(self.whitespace)
+        self.set_time(self.final_send)
+        await self.run_function("trigger_looking_ahead")
+
+        staff = list(self.looking_ahead_to)
+        self.assertEqual(len(self.sent), 4)
+        self.assert_message(self.sent[0], "Looking ahead to December (as of 2026-10-17)", staff, [])
+        for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
+            self.assert_message(message, subject, [to], staff)
+
+    async def test_redirect_out_of_season_error(self):
+        self.redirect_emails_to(self.redirect)
+        self.set_time(self.after_season)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent(f"[To: {self.maintainer}] Error generating report", [self.redirect])
+
+    async def test_whitespace_redirect_out_of_season_error(self):
+        self.redirect_emails_to(self.whitespace)
+        self.set_time(self.after_season)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent("Error generating report", [self.maintainer])
