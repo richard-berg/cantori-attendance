@@ -430,6 +430,36 @@ class ReportTests(EndToEndTestCase):
             },
         )
 
+    async def test_consistency_report_switches_seasons_at_new_york_midnight(self):
+        for utc_hour, local_time, concert, candidate in (
+            (2, "2027-06-30 22:00:00 EDT", real.date(2027, 6, 30), "June Singer"),
+            (4, "2027-07-01 00:00:00 EDT", real.date(2027, 7, 31), "July Singer"),
+        ):
+            with self.subTest(utc_hour=utc_hour), patch.multiple(
+                sys.modules[__name__],
+                CYCLES=["Dec 20, 2026", "Jun 30, 2027", "Jul 31, 2027"],
+                ROSTER=[("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes")],
+                ACTIVE=[("Ben Bass", "ben@example.com", "Bass 2")],
+                AUDITIONS=[
+                    ("June Singer", "2026-27", "Accepted"),
+                    ("July Singer", "2027-28", "Accepted"),
+                ],
+                CONCERTS=f"Forecast\r,Concert\r,{concert:%m-%d-%Y}\rBen Bass,1\r",
+            ):
+                self.set_time(real.datetime(2027, 7, 1, utc_hour, tzinfo=real.timezone.utc))
+                self.sent.clear()
+                for count in (1, 2):
+                    await self.run_function("trigger_consistency_report")
+                    self.assertEqual(len(self.sent), count)
+                    report = self.assert_message(
+                        self.sent[-1],
+                        f"ChoirGenius vs Monday.com consistency check failed! (as of {local_time})",
+                        [ATTENDANCE, SENDER],
+                        [],
+                    )
+                    self.assertIn(f"On the {concert:%B} roster*, but not 'Active' in CG", report)
+                    self.assertEqual(report["Audition status 'Accepted', but not in Roster"], [candidate])
+
     async def test_member_nags(self):
         await self.run_function("trigger_member_nags")
         self.assertEqual(len(self.sent), 2)
