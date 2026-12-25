@@ -174,7 +174,7 @@ async def send_consistency_report(force: bool = False):
 async def build_consistency_report() -> Tuple[Email, bool]:
     current_nyc_time = datetime.now(ZoneInfo("America/New_York"))
     current_nyc_date = current_nyc_time.date()
-    season = _determine_season(date.today())
+    season = _determine_season(current_nyc_date)
 
     async with await _get_choirgenius() as cg:
         roster, candidates, cg_active = await gather(
