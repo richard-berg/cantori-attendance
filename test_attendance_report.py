@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -131,6 +131,66 @@ class ConcertDayRehearsalTests(TestCase):
         risk = soup.find("h2", string="At risk (3+ projected absences):").find_next("table")
         self.assertEqual(
             [row.get_text(" ", strip=True) for row in risk.select("tbody tr")], ["Blair 3 2 0"]
+        )
+
+
+class AbsenceChecklistTests(TestCase):
+    def _report(self, records):
+        """Each singer has six completed rehearsals followed by one future rehearsal."""
+        cycle_to = date(2026, 10, 31)
+        past = [date(2026, 9, 3) + timedelta(weeks=i) for i in range(6)]
+        future = date(2026, 10, 15)
+        projected = pandas.DataFrame(records, columns=["Name", *past, future])
+        actual = projected.drop(columns=[future])
+        roster = pandas.DataFrame(
+            {
+                "Name": actual["Name"],
+                cycle_to: "Yes",
+                "Voice Part": "Soprano",
+                "sort_key": 1,
+                "color": "red",
+                "Email": [f"{name}@example.com" for name in actual["Name"]],
+                "Chorus Emails": "Yes",
+            }
+        )
+
+        recipients = ("attendance@example.com",)
+        args = (actual, projected, roster, past[-1], past[0], cycle_to)
+        with patch("attendance_report.ATTENDANCE_EMAILS", recipients):
+            email, due = generate_attendance_report(*args)
+            self.assertTrue(due)
+            self.assertEqual((email.to, email.cc), (recipients, ()))
+            self.assertEqual(generate_attendance_report(*args), (email, due))
+
+        soup = BeautifulSoup(email.body, "html.parser")
+        details = soup.find("h2", string="Absence details:").find_next("table")
+        rows = [row.get_text(" ", strip=True) for row in details.select("tbody tr")]
+        checklist = [li.get_text(" ", strip=True) for li in details.find_next("ul").find_all("li")]
+        actions = [item for item in checklist if " absence :" in item]
+        return soup, rows, actions
+
+    def test_fifth_and_sixth_absences_share_one_checklist_action(self):
+        fifth = ("Fifth", 1, 0, 0, 0, 0, 0, 1)
+        sixth = ("Sixth", 0, 0, 0, 0, 0, 0, 1)
+        for records, expected in (
+            ([fifth, sixth], ["Fifth Marked 5th", "Sixth Marked 6th"]),
+            ([fifth], ["Fifth Marked 5th"]),
+            ([sixth], ["Sixth Marked 6th"]),
+        ):
+            with self.subTest(details=expected):
+                _, rows, actions = self._report(records)
+                self.assertEqual(rows, expected)
+                self.assertEqual(
+                    actions, ["5th+ absence : Janara removes them from this cycle (no exceptions)."]
+                )
+
+    def test_projected_fifth_absence_keeps_fourth_absence_action(self):
+        soup, rows, actions = self._report([("Projected", 1, 1, 0, 0, 0, 0, 0)])
+        risk = soup.find("h2", string="At risk (3+ projected absences):").find_next("table")
+        self.assertEqual(risk.select_one("tbody tr").get_text(" ", strip=True), "Projected 5 4 0")
+        self.assertEqual(rows, ["Projected Marked 4th"])
+        self.assertEqual(
+            actions, ["4th absence : Mark checks their preparedness; they may be asked to withdraw."]
         )
 
 
