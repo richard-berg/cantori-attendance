@@ -524,3 +524,56 @@ class PartialAttendanceTests(TestCase):
         self.assertEqual(projected.loc[0, "Concerts_Marked_Singing"], 1)
         self.assertTrue(worth_sending)
         self.assertIn("Partial Singer", email.body)
+
+
+class ConcertConsistencyTests(TestCase):
+    def setUp(self):
+        self.recipients = ("attendance@example.com", "director@example.com")
+        self.enterContext(patch("consistency_report.CONSISTENCY_EMAILS", self.recipients))
+
+        cycle_to = date(2026, 10, 31)
+        names = ["Alex", "Blair", "Casey", "Drew"]
+        emails = [f"{name}@example.com" for name in names]
+        roster = pandas.DataFrame(
+            {
+                "Name": names,
+                cycle_to: ["Yes", "Partial", "Maybe", "No"],
+                "Voice Part": "Soprano",
+                "sort_key": 1,
+                "color": "red",
+                "Email": emails,
+            }
+        )
+        candidates = pandas.DataFrame(
+            {"Name": names, "EMAIL": emails, "Group": "2026-27", "RESULT": "Accepted"}
+        )
+        self.active = pandas.DataFrame(
+            {"whole_name": names, "primary_email": emails, "voice_part": "Soprano"}
+        )
+        projected = pandas.DataFrame({"Name": names})
+        self.args = (roster, candidates, self.active, projected, "2026-27", cycle_to, datetime(2026, 9, 24))
+
+    def assert_no_concert_issues(self, soup):
+        section = soup.find("h1", string="Concert Attendance Issues").parent
+        self.assertEqual([p.get_text(strip=True) for p in section.select("h2 + p")], ["None"] * 4)
+
+    def test_no_concert_dates_on_repeated_reports(self):
+        for invocation in range(2):
+            with self.subTest(invocation=invocation):
+                email, worth_sending = generate_consistency_report(*self.args)
+
+                self.assertFalse(worth_sending)
+                self.assert_no_concert_issues(BeautifulSoup(email.body, "html.parser"))
+
+    def test_voice_mismatch_without_concert_dates(self):
+        self.active.loc[0, "voice_part"] = "Alto"
+
+        email, worth_sending = generate_consistency_report(*self.args)
+
+        self.assertTrue(worth_sending)
+        self.assertEqual(email.to, self.recipients)
+        self.assertEqual(email.cc, ())
+        soup = BeautifulSoup(email.body, "html.parser")
+        self.assert_no_concert_issues(soup)
+        table = soup.find("h2", string="Voice part mismatch").find_next("table")
+        self.assertEqual(table.find("tbody").get_text(" ", strip=True), "Alex Soprano Alto")
