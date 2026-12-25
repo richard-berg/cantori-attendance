@@ -30,6 +30,31 @@ class PreviewReportTests(IsolatedAsyncioTestCase):
 
             send.assert_not_awaited()
 
+    async def test_due_reports_refresh_preview_without_sending(self):
+        reports = (
+            "attendance_report",
+            "projected_attendance_report",
+            "consistency_report",
+            "looking_ahead_report",
+        )
+        for report in reports:
+            with (
+                self.subTest(report=report),
+                TemporaryDirectory() as directory,
+                patch.object(preview_report, "OUTPUT_DIR", Path(directory)),
+                patch.object(preview_report, f"build_{report}", new_callable=AsyncMock) as build,
+                patch.object(function_app, "send_email", new_callable=AsyncMock) as send,
+                patch("graph_email.send_email", send),
+                patch.object(preview_report, "send_email", send, create=True),
+            ):
+                path = Path(directory) / f"{report}.html"
+                for body in ("<body>Répétition générale</body>", "<body>Après</body>"):
+                    build.return_value = (Email("Report", body, ("test@example.com",)), True)
+                    self.assertEqual(await preview_report.preview_report(report), path)
+                    self.assertEqual(path.read_bytes(), body.encode("utf-8"))
+
+                send.assert_not_called()
+
     async def test_member_nags_preview_only_first_email(self):
         first = Email("First", "<body>First member</body>", ("first@example.com",))
 
