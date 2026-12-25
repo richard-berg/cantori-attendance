@@ -479,6 +479,30 @@ class ReportTests(EndToEndTestCase):
             bullets = BeautifulSoup(message["body"]["content"], "html.parser").select_one("ul").select("li")
             self.assertEqual([b.get_text() for b in bullets], unmarked)
 
+    async def test_member_nags_skip_fully_marked_singers(self):
+        projected = (
+            "Forecast\r,Rehearsal,Rehearsal,Rehearsal\r,10-08-2026,10-15-2026,10-22-2026\r"
+            "Ben Bass,1,1,1\r"
+            "Tess Tenor,0.5,0,1\r"
+            "Zoë Alto,0,0,0\r"
+            "Sam Soprano,1,0.5,0\r"
+            "Join Er,1,1,1\r"
+            # Only the October Maybe and No singers have unmarked rehearsals.
+            "May Be,1,,1\r"
+            "Rita Returner,1,1,\r"
+        )
+        self._patch(patch(f"{__name__}.PROJECTED", projected))
+
+        for _ in range(2):
+            await self.run_function("trigger_member_nags")
+            self.assertEqual(self.sent, [])
+
+        req = func.HttpRequest("POST", "https://localhost/api/member_nags", body=b"")
+        response = await self.run_function("post_member_nags", req=req)
+        self.assertIsNotNone(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sent, [])
+
     async def test_looking_ahead_and_welcome_emails(self):
         self.set_time(real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc))
         await self.run_function("trigger_looking_ahead")
