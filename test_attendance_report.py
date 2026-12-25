@@ -5,10 +5,30 @@ from unittest.mock import patch
 import pandas
 from bs4 import BeautifulSoup
 
+import monday
 from attendance_report import generate_attendance_report
 from choirgenius import EVENT_WEIGHTS, RETREAT_WEIGHT, ChoirGenius
 from consistency_report import generate_consistency_report
 from projected_report import generate_projected_attendance_report
+from report_utils import _wrap_body
+
+
+class ReportFooterTests(TestCase):
+    def test_data_source_links_follow_roster_board(self):
+        for board_id in (monday.ROSTER_BOARD_ID, "123456789"):
+            with self.subTest(board_id=board_id), patch.object(monday, "ROSTER_BOARD_ID", board_id):
+                soup = BeautifulSoup(_wrap_body("<p>Test report</p>"), "html.parser")
+                urls = [
+                    "https://cantori.choirgenius.com/accounts/manage",
+                    "https://cantori.choirgenius.com/report/attendance_grid_report",
+                    "https://cantori.choirgenius.com/report/attendance_grid_forecast_report",
+                    f"https://cantorinewyork.monday.com/boards/{board_id}",
+                    "https://cantorinewyork.monday.com/boards/3767283316/views/111015403",
+                ]
+                self.assertCountEqual(
+                    [(link["href"], link.get_text(strip=True)) for link in soup.select("li a")],
+                    [(url, url) for url in urls],
+                )
 
 
 class ConcertDayRehearsalTests(TestCase):

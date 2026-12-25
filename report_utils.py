@@ -6,6 +6,8 @@ from typing import Iterable, List, Tuple
 import numpy as np
 import pandas
 
+import monday
+
 
 class MondayConcertState(Enum):
     YES = "Yes"
@@ -314,7 +316,8 @@ def _wrap_body(body: str) -> str:
 
 
 def _footer() -> str:
-    return """
+    roster_url = f"https://cantorinewyork.monday.com/boards/{monday.ROSTER_BOARD_ID}"
+    return f"""
     <div style="font-size: 0.75rem">
         <p>
         This report was written by
@@ -326,7 +329,7 @@ def _footer() -> str:
             <li><a href="https://cantori.choirgenius.com/accounts/manage">https://cantori.choirgenius.com/accounts/manage</a></li>
             <li><a href="https://cantori.choirgenius.com/report/attendance_grid_report">https://cantori.choirgenius.com/report/attendance_grid_report</a></li>
             <li><a href="https://cantori.choirgenius.com/report/attendance_grid_forecast_report">https://cantori.choirgenius.com/report/attendance_grid_forecast_report</a></li>
-            <li><a href="https://cantorinewyork.monday.com/boards/9192120251/views/195540167">https://cantorinewyork.monday.com/boards/9192120251/views/195540167</a></li>
+            <li><a href="{roster_url}">{roster_url}</a></li>
             <li><a href="https://cantorinewyork.monday.com/boards/3767283316/views/111015403">https://cantorinewyork.monday.com/boards/3767283316/views/111015403</a></li>
         </ul>
     </div>
