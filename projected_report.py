@@ -34,9 +34,10 @@ def generate_projected_attendance_report(
 
     singing_this_cycle = join[f"{cycle_to}_roster"].isin(SINGING_STATES)
 
+    has_forecast = join["projected"] == "both"
     confirmed = join[next_rehearsal] > 0
     marked_absent = join[next_rehearsal] == 0
-    not_marked = join[next_rehearsal].isna()
+    not_marked = has_forecast & join[next_rehearsal].isna()
 
     subtotals = {
         "Confirmed": confirmed,
@@ -49,7 +50,7 @@ def generate_projected_attendance_report(
     {format_subtotals_table(join[singing_this_cycle], subtotals)}
 
     <h1>Absence Details</h1>
-    {_projected_absence_details(join[singing_this_cycle], next_rehearsal)}
+    {_projected_absence_details(join[singing_this_cycle & has_forecast], next_rehearsal)}
     """  # noqa: F821
 
     email = Email(
