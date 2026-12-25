@@ -155,6 +155,75 @@ class LookingAheadReportTests(TestCase):
         email, _ = generate_looking_ahead_report(_data(FINAL))
         self.assertIn("is being emailed a welcome note today", email.body)
 
+    def _assert_welcome_sections(
+        self, body: str, *, returners: list[str], returning_note: str | None, joining_note: str | None
+    ):
+        soup = BeautifulSoup(body, "html.parser")
+        text = " ".join(soup.get_text(" ").split())
+        returning_start = text.index("members are returning")
+        accepted_start = text.index("accepted auditionees are on the sidelines", returning_start)
+        joining_start = text.index("will join us for December", accepted_start)
+        waiting_start = text.index("haven't committed to December", joining_start)
+
+        for section, members, note in (
+            (text[returning_start:accepted_start], returners, returning_note),
+            (text[joining_start:waiting_start], ["Joining Auditionee"], joining_note),
+        ):
+            for name in SINGERS:
+                self.assertEqual(section.count(name), members.count(name), name)
+            if note is None:
+                self.assertNotIn("welcome note", section)
+            else:
+                self.assertIn(note, section)
+        self.assertEqual(text.count("welcome note"), sum(note is not None for note in (returning_note, joining_note)))
+
+    def test_welcome_notes_match_recipients_in_each_section(self):
+        for today, claim in (
+            (MIDPOINT, f"Each of these singers will be emailed a welcome note on {FINAL}."),
+            (FINAL, "Each of these singers is being emailed a welcome note today."),
+        ):
+            for missing, address, returning_note, joining_note in (
+                ("Returning Member", "joining@example.com", None, claim),
+                ("Joining Auditionee", "returning@example.com", claim, None),
+            ):
+                with self.subTest(today=today, missing=missing):
+                    data = _data(today)
+                    data.roster.loc[data.roster.Name == missing, "Email"] = None
+
+                    report, send_report = generate_looking_ahead_report(data)
+                    welcomes, send_welcomes = generate_welcome_emails(data)
+                    self.assertTrue(send_report)
+                    self.assertEqual(send_welcomes, today == FINAL)
+                    self.assertEqual((report.to, report.cc), (LOOKING_AHEAD_EMAILS, ()))
+                    self.assertEqual([(e.to, e.cc) for e in welcomes], [((address,), WELCOME_CC)])
+                    self._assert_welcome_sections(
+                        report.body,
+                        returners=["Returning Member"],
+                        returning_note=returning_note,
+                        joining_note=joining_note,
+                    )
+
+    def test_welcome_note_counts_only_reachable_returners(self):
+        data = _data(FINAL)
+        data.roster.loc[data.roster.Name == "Later Singer", NEXT_CYCLE_TO] = "Yes"
+        data.roster.loc[data.roster.Name == "Later Singer", "Email"] = None
+
+        report, send_report = generate_looking_ahead_report(data)
+        welcomes, send_welcomes = generate_welcome_emails(data)
+        self.assertTrue(send_report)
+        self.assertTrue(send_welcomes)
+        self.assertEqual((report.to, report.cc), (LOOKING_AHEAD_EMAILS, ()))
+        self.assertEqual(
+            [(e.to, e.cc) for e in welcomes],
+            [(("returning@example.com",), WELCOME_CC), (("joining@example.com",), WELCOME_CC)],
+        )
+        self._assert_welcome_sections(
+            report.body,
+            returners=["Returning Member", "Later Singer"],
+            returning_note="1 of these singers is being emailed a welcome note today.",
+            joining_note="Each of these singers is being emailed a welcome note today.",
+        )
+
     def test_unknown_next_first_rehearsal(self):
         email, _ = generate_looking_ahead_report(_data(next_first_rehearsal=None))
         self.assertIn("first rehearsal on TBD", email.body)

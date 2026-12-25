@@ -78,13 +78,8 @@ def generate_looking_ahead_report(data: LookingAheadData) -> Tuple[Email, bool]:
     worth_sending = data.today in (midpoint, final)
 
     next_name = _cycle_name(data.next_cycle_to)
-    if data.today == final:
-        welcome_note = "Each of these singers is being emailed a welcome note today."
-    elif data.today > final:
-        welcome_note = f"Each of these singers was emailed a welcome note on {final}."
-    else:
-        welcome_note = f"Each of these singers will be emailed a welcome note on {final}."
-
+    returners = join[groups.returners]
+    joining_auditionees = join[groups.joining_auditionees]
     first_rehearsal = data.next_first_rehearsal or "TBD"
 
     body = f"""
@@ -104,15 +99,15 @@ def generate_looking_ahead_report(data: LookingAheadData) -> Tuple[Email, bool]:
     </p>
 
     <h2><b>{groups.returners.sum()}</b> members are returning for {next_name}:</h2>
-    {format_singers_indented(join[groups.returners])}
-    <p>{welcome_note}</p>
+    {format_singers_indented(returners)}
+    {_welcome_note(returners, data.today, final)}
 
     <h2><b>{(groups.joining_auditionees | groups.uncommitted_auditionees).sum()}</b> accepted auditionees are on the sidelines this cycle:</h2>
     <ul>
         <li>
             <p><b>{groups.joining_auditionees.sum()}</b> will join us for {next_name}:</p>
-            {format_singers_indented(join[groups.joining_auditionees])}
-            <p>{welcome_note}</p>
+            {format_singers_indented(joining_auditionees)}
+            {_welcome_note(joining_auditionees, data.today, final)}
         </li>
         <li>
             <p><b>{groups.uncommitted_auditionees.sum()}</b> haven't committed to {next_name}:</p>
@@ -147,6 +142,21 @@ def generate_looking_ahead_report(data: LookingAheadData) -> Tuple[Email, bool]:
         to=LOOKING_AHEAD_EMAILS,
     )
     return email, worth_sending
+
+
+def _welcome_note(singers: pandas.DataFrame, today: date, final: date) -> str:
+    count = sum(_has_email(row) for _, row in singers.iterrows())
+    if not count:
+        return ""
+
+    all_reachable = count == len(singers)
+    subject = "Each of these singers" if all_reachable else f"{count} of these singers"
+    singular = all_reachable or count == 1
+    if today == final:
+        return f"<p>{subject} {'is' if singular else 'are'} being emailed a welcome note today.</p>"
+    if today > final:
+        return f"<p>{subject} {'was' if singular else 'were'} emailed a welcome note on {final}.</p>"
+    return f"<p>{subject} will be emailed a welcome note on {final}.</p>"
 
 
 def generate_welcome_emails(data: LookingAheadData) -> Tuple[List[Email], bool]:
