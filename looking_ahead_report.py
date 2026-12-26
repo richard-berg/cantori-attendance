@@ -148,14 +148,14 @@ def _welcome_note(singers: pandas.DataFrame, today: date, final: date) -> str:
     count = sum(_has_email(row) for _, row in singers.iterrows())
     if not count:
         return ""
+    if today > final:
+        return f"<p>The scheduled date for welcome notes was {final}.</p>"
 
     all_reachable = count == len(singers)
     subject = "Each of these singers" if all_reachable else f"{count} of these singers"
     singular = all_reachable or count == 1
     if today == final:
         return f"<p>{subject} {'is' if singular else 'are'} being emailed a welcome note today.</p>"
-    if today > final:
-        return f"<p>{subject} {'was' if singular else 'were'} emailed a welcome note on {final}.</p>"
     return f"<p>{subject} will be emailed a welcome note on {final}.</p>"
 
 
