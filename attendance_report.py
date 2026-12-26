@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Tuple
 import pandas
-from choirgenius import EVENT_WEIGHTS
+from choirgenius import EVENT_WEIGHTS, has_rows, rehearsal_dates, unique_names, valid_attendance_rows
 from report_utils import (
     ATTENDANCE_EMAILS,
     MAYBE_STATES,
@@ -45,14 +45,19 @@ def _format_absence_number(absences: float) -> str:
     return emphasize_absences(int(absences), _ordinal(int(absences)))
 
 
-def _format_absence_checklist(absent: pandas.DataFrame) -> str:
+def _format_absence_checklist(
+    absent: pandas.DataFrame, rehearsal_date: date, current_nyc_date: date
+) -> str:
     if absent.empty:
         return ""
 
+    attendance = (
+        "tonight's attendance" if rehearsal_date == current_nyc_date else f"attendance for {rehearsal_date}"
+    )
     awol = " Follow up with AWOL singers." if (absent.Excused == "AWOL?").any() else ""
     lines = [
         f"{_owner('Stephen/Attendance')}: confirm who was truly absent, and who told us in advance.",
-        f"{_owner('Janara')}: then fix tonight's attendance in ChoirGenius.{awol}",
+        f"{_owner('Janara')}: then fix {attendance} in ChoirGenius.{awol}",
     ]
     tiers = set(absent.Absences_actual.dropna().clip(upper=5).astype(int))
     lines += [
@@ -70,36 +75,69 @@ def generate_attendance_report(
     current_nyc_date: date,
     cycle_from: date,
     cycle_to: date,
-) -> Tuple[Email, bool]:
-    """Returns: Email, worth_sending"""
-
-    past_rehearsals = [c for c in actual_attendance.columns if isinstance(c, date)]
-    first_rehearsal = min(past_rehearsals) if past_rehearsals else cycle_from
-    most_recent_rehearsal = max(past_rehearsals) if past_rehearsals else None
-    today_is_thursday = current_nyc_date.weekday == 3
-    worth_sending = today_is_thursday or most_recent_rehearsal == current_nyc_date
-
-    future_rehearsals = [
-        c
-        for c in projected_attendance.columns
-        if isinstance(c, date) and (most_recent_rehearsal is None or c > most_recent_rehearsal)
+) -> Tuple[Email | None, bool]:
+    """Return a preview and timer eligibility, or no report for insufficient evidence."""
+    roster_columns: list[str | date] = [
+        "Name", cycle_to, "Voice Part", "sort_key", "color", "Email", "Chorus Emails"
     ]
+    past_rehearsals = rehearsal_dates(actual_attendance, cycle_from, min(current_nyc_date, cycle_to))
+    projected_dates = rehearsal_dates(projected_attendance, cycle_from, cycle_to)
+    if not past_rehearsals or not projected_dates or not has_rows(roster, *roster_columns):
+        return None, False
 
-    actual_attendance["Attended"] = (actual_attendance[past_rehearsals] > 0).sum(axis=1)
-    actual_attendance["Absences"] = weighted_absences(
-        actual_attendance[past_rehearsals].fillna(0), actual_attendance.attrs.get(EVENT_WEIGHTS, {})
-    )
-    actual_attendance["Partials"] = (actual_attendance[past_rehearsals] == 0.5).sum(axis=1)
+    first_rehearsal = min(past_rehearsals)
+    most_recent_rehearsal = max(past_rehearsals)
+    actual_weights = actual_attendance.attrs.get(EVENT_WEIGHTS, {})
+    projected_weights = projected_attendance.attrs.get(EVENT_WEIGHTS, {})
+    # A missing date or conflicting retreat classification invalidates absence totals.
+    if set(past_rehearsals) != {d for d in projected_dates if d <= most_recent_rehearsal}:
+        return None, False
+    if any(actual_weights.get(d, 1) != projected_weights.get(d, 1) for d in past_rehearsals):
+        return None, False
 
-    # Only count explicitly marked absences, not dates that haven't been marked
-    projected_attendance["Absences"] = weighted_absences(
-        projected_attendance[future_rehearsals], projected_attendance.attrs.get(EVENT_WEIGHTS, {})
-    )
+    actual_rows = valid_attendance_rows(actual_attendance, past_rehearsals)
+    projected_rows = valid_attendance_rows(projected_attendance, projected_dates)
+    singers = roster.loc[unique_names(roster), roster_columns]
+    actual = actual_attendance.loc[actual_rows, past_rehearsals].astype("Float64")
+    projected = projected_attendance.loc[projected_rows, projected_dates].astype("Float64")
 
-    join = roster.merge(projected_attendance, on="Name", how="outer", indicator="projected")
-    join = join.merge(
-        actual_attendance, on="Name", how="outer", indicator="actual", suffixes=("_projected", "_actual")
+    # An individual blank counts as absent only inside an otherwise recorded rehearsal.
+    matched_names = (
+        set(singers.loc[singers[cycle_to].isin(SINGING_STATES), "Name"])
+        & set(projected_attendance.loc[projected_rows, "Name"])
+        & set(actual_attendance.loc[actual_rows, "Name"])
     )
+    matched_actual = actual_attendance.loc[actual_rows, "Name"].isin(matched_names)
+    if not matched_names or actual.loc[matched_actual].isna().all().any():
+        return None, False
+
+    # A short export may stop at a complete row. Only fall back to an older
+    # rehearsal when both grids cover the current singing roster.
+    same_day = most_recent_rehearsal == current_nyc_date
+    if not same_day and len(matched_names) != roster[cycle_to].isin(SINGING_STATES).sum():
+        return None, False
+
+    worth_sending = current_nyc_date.weekday() == 3 or same_day
+    actual_attendance["Attended"] = (actual > 0).sum(axis=1)
+    actual_attendance["Absences"] = weighted_absences(actual.fillna(0), actual_weights)
+    actual_attendance["Partials"] = (actual == 0.5).sum(axis=1)
+
+    # A plan must not revive an expired date or a cancellation in the actual grid.
+    future_rehearsals = [
+        d for d in projected_dates if d >= current_nyc_date and d not in actual_attendance.columns
+    ]
+    projected_attendance["Absences"] = weighted_absences(projected[future_rehearsals], projected_weights)
+
+    # Join just the calculated statistics and latest marks. A concert column on
+    # the roster can have the same date as a rehearsal.
+    plans = projected_attendance.loc[projected_rows, ["Name", "Absences"]].assign(
+        Planned=projected[most_recent_rehearsal]
+    )
+    results = actual_attendance.loc[actual_rows, ["Name", "Attended", "Absences", "Partials"]].assign(
+        Tonight=actual[most_recent_rehearsal]
+    )
+    join = singers.merge(plans, on="Name", how="left")
+    join = join.merge(results, on="Name", how="outer", suffixes=("_projected", "_actual"))
     join = _fill_and_sort(join)
 
     join["Absences_total"] = join.Absences_actual + join.Absences_projected
@@ -111,17 +149,12 @@ def generate_attendance_report(
 
     active_emails = join["Chorus Emails"] == "Yes"
 
-    at_risk = singing_this_cycle & (join.Absences_total >= 3)
-
-    if most_recent_rehearsal is not None:
-        present_tonight = (join[f"{most_recent_rehearsal}_actual"] > 0).fillna(False)
-        partial_tonight = (join[f"{most_recent_rehearsal}_actual"] == 0.5).fillna(False)
-        absent_tonight = singing_this_cycle & ~present_tonight
-        marked_absent = join[f"{most_recent_rehearsal}_projected"] == 0
-    else:
-        present_tonight = partial_tonight = absent_tonight = marked_absent = pandas.Series(
-            False, index=join.index
-        )
+    matched = join.Name.isin(matched_names)
+    at_risk = matched & (join.Absences_total >= 3)
+    present_tonight = (join.Tonight > 0).fillna(False)
+    partial_tonight = (join.Tonight == 0.5).fillna(False)
+    absent_tonight = matched & ~present_tonight
+    marked_absent = join.Planned == 0
 
     join["Excused"] = marked_absent.fillna(False).map(lambda x: "Marked" if x else "AWOL?")
     join["Absence_number"] = join.Absences_actual.map(_format_absence_number)
@@ -149,7 +182,7 @@ def generate_attendance_report(
 
     <h2>Absence details:</h2>
     {_table(join[absent_tonight], columns=["Name", "Excused", "Absence_number"], color_names=True)}
-    {_format_absence_checklist(join[absent_tonight])}
+    {_format_absence_checklist(join[absent_tonight], most_recent_rehearsal, current_nyc_date)}
 
     <h2>Singers who were late:</h2>
     {format_singers_indented(join[singing_this_cycle & partial_tonight])}

@@ -11,6 +11,7 @@ from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
 import azure.functions as func
+import httpx
 from aiohttp import web
 from azure.functions.http import HttpResponseConverter
 from azure.functions.timer import TimerRequest
@@ -509,3 +510,255 @@ class ReportTests(EndToEndTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Current UTC time: 2026-10-09 02:00:00+00:00", response.get_body().decode())
         self.assertIn("Current NYC time: 2026-10-08 22:00:00-04:00", response.get_body().decode())
+
+
+class ActualAttendanceTests(EndToEndTestCase):
+    def assert_report(self, day: str):
+        report = self.assert_sent(f"Attendance Report for {day}", [ATTENDANCE, SENDER, SECTION_LEADERS])
+        self.assertIn(f"This Week ({day})", report)
+        return report
+
+    async def post_report(self):
+        req = func.HttpRequest("POST", "https://localhost/api/attendance_report", body=b"")
+        await self.run_function("post_attendance_report", req=req)
+
+    async def assert_no_report(self):
+        await self.run_function("trigger_attendance_report")
+        self.assertEqual(len(self.sent), 0)
+        await self.post_report()
+        self.assertEqual(len(self.sent), 0)
+
+    async def test_delayed_actual_uses_local_thursday_and_real_rehearsal_date(self):
+        self.set_time(real.datetime(2026, 10, 16, 2, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_attendance_report")
+        self.assert_report("2026-10-08")
+        body = self.sent[0]["body"]["content"]
+        self.assertIn("then fix attendance for 2026-10-08 in ChoirGenius.", body)
+        self.assertNotIn("tonight's attendance", body)
+
+        self.sent.clear()
+        self.set_time(real.datetime(2026, 10, 17, 2, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_attendance_report")
+        self.assertEqual(len(self.sent), 0)
+        await self.post_report()
+        self.assert_report("2026-10-08")
+
+    async def test_saturday_same_day_retreat(self):
+        self.set_time(real.datetime(2026, 9, 27, 2, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_attendance_report")
+        self.assert_report("2026-09-26")
+
+    async def test_forced_report_includes_today_starting_at_seven_in_new_york(self):
+        cutoff = real.datetime(2026, 10, 8, 23, tzinfo=real.timezone.utc)
+        for seconds, day, end in (
+            (-1, "2026-10-01", "10-08-2026"),
+            (0, "2026-10-08", "10-09-2026"),
+            (1800, "2026-10-08", "10-09-2026"),
+        ):
+            with self.subTest(seconds=seconds):
+                self.set_time(cutoff + real.timedelta(seconds=seconds))
+                self.sent.clear()
+                self.calls.clear()
+                await self.post_report()
+                self.assert_report(day)
+                self.assertEqual(
+                    [c.form["range_end[date]"] for c in self.calls_to(CHOIRGENIUS, "POST")
+                     if c.url.name == "attendance_grid_report"],
+                    [end],  # ChoirGenius is queried one extra day.
+                )
+
+    async def test_no_report_before_first_rehearsal_or_without_source_rows(self):
+        self.set_time(real.datetime(2026, 9, 25, 2, tzinfo=real.timezone.utc))
+        await self.assert_no_report()
+        self.set_time(self.now)
+        for key, csv in (("ACTUAL", ACTUAL), ("PROJECTED", PROJECTED)):
+            headers = "".join(csv.splitlines(keepends=True)[:3])
+            with self.subTest(key=key), patch(f"{__name__}.{key}", headers):
+                await self.assert_no_report()
+
+    async def test_delayed_report_requires_complete_singer_coverage(self):
+        self.set_time(real.datetime(2026, 10, 16, 2, tzinfo=real.timezone.utc))
+        for key, csv in (("ACTUAL", ACTUAL), ("PROJECTED", PROJECTED)):
+            # A response can end at a valid row boundary while omitting the remaining singers.
+            first_row_only = "".join(csv.splitlines(keepends=True)[:4])
+            with self.subTest(key=key), patch(f"{__name__}.{key}", first_row_only):
+                self.sent.clear()
+                await self.assert_no_report()
+
+    async def test_wholly_blank_latest_with_populated_history_blocks_even_forced_mail(self):
+        lines = ACTUAL.splitlines()
+        blank = "\r".join(lines[:3] + [line.rsplit(",", 1)[0] + "," for line in lines[3:]]) + "\r"
+        with patch(__name__ + ".ACTUAL", blank):
+            await self.assert_no_report()
+        with patch(__name__ + ".ACTUAL", blank.replace(",\r", ",0\r")):
+            await self.run_function("trigger_attendance_report")
+        self.assertEqual(self.assert_report("2026-10-08")["This Week (2026-10-08)"][-1], "0 4 0")
+
+    async def test_missing_latest_forecast_or_disagreement_about_retreat_weight(self):
+        for forecast in (
+            PROJECTED.replace("10-08-2026", "10-07-2026"),
+            PROJECTED.replace("Fall Retreat, Day 1", "Regular Rehearsal"),
+        ):
+            with self.subTest(), patch(__name__ + ".PROJECTED", forecast):
+                await self.assert_no_report()
+
+    async def test_missing_join_does_not_count_as_absent_or_trigger_follow_up(self):
+        for source, csv in (
+            ("ACTUAL", ACTUAL.replace("Sam Soprano,1,0,\r", "")),
+            ("PROJECTED", PROJECTED.replace("Sam Soprano,1,0,,,\r", "")),
+        ):
+            with self.subTest(source=source), patch(f"{__name__}.{source}", csv):
+                self.sent.clear()
+                await self.run_function("trigger_attendance_report")
+                report = self.assert_report("2026-10-08")
+                self.assertEqual(report["Absence details:"], ["Zoë Alto Marked 3rd"])
+                self.assertEqual(report["This Week (2026-10-08)"][-1], "2 1 1")
+                self.assertEqual(report["At risk (3+ projected absences):"][-1], "Zoë Alto 4 3 0")
+                for warning in ("AWOL", "2nd absence"):
+                    self.assertNotIn(warning, self.sent[0]["body"]["content"])
+
+    async def test_cancelled_actual_does_not_reappear_in_projected_risk(self):
+        actual = ACTUAL.replace(",Rehearsal\r", ",Rehearsal (canceled)\r")
+        with patch(__name__ + ".ACTUAL", actual):
+            await self.run_function("trigger_attendance_report")
+        report = self.assert_report("2026-10-01")
+        # The retreat and one upcoming absence count. The canceled October 8 does not.
+        self.assertEqual(report["At risk (3+ projected absences):"][-1], "Zoë Alto 3 2 0")
+
+    async def test_cancelled_events_do_not_count_as_rehearsals_or_absences(self):
+        actual = ACTUAL.replace("Fall Retreat, Day 1", "Canceled Fall Retreat")
+        plans = PROJECTED.replace("Fall Retreat, Day 1", "Canceled Fall Retreat")
+        with patch(__name__ + ".ACTUAL", actual), patch(__name__ + ".PROJECTED", plans):
+            await self.run_function("trigger_attendance_report")
+        report = self.assert_report("2026-10-08")
+        self.assertIn("This Cycle (2026-10-01 to 2026-10-31)", report)
+        self.assertEqual(report["Absence details:"], ["Sam Soprano AWOL? 2nd", "Zoë Alto Marked"])
+        self.assertEqual(report["At risk (3+ projected absences):"], ["Projected Total So Far Late"])
+        self.sent.clear()
+        cancelled = "Attendance\r,Rehearsal (Cancelled)\r,10-08-2026\rBen Bass,0\r"
+        with patch(__name__ + ".ACTUAL", cancelled), patch(__name__ + ".PROJECTED", cancelled):
+            await self.assert_no_report()
+
+
+class ReminderEvidenceTests(EndToEndTestCase):
+    async def test_missing_forecast_row_and_redirection(self):
+        with patch(__name__ + ".PROJECTED", PROJECTED.replace("Sam Soprano,1,0,,,\r", "")):
+            await self.run_function("trigger_member_nags")
+            self.assert_sent(
+                "Tess, please mark your Cantori attendance", ["tess@example.com"], [ATTENDANCE, SENDER]
+            )
+            self.sent.clear()
+            self.redirect_emails_to("operator@example.com")
+            req = func.HttpRequest("POST", "https://localhost/api/member_nags", body=b"")
+            await self.run_function("post_member_nags", req=req)
+            self.assert_sent(
+                f"[To: tess@example.com; Cc: {ATTENDANCE}, {SENDER}] Tess, please mark your Cantori attendance",
+                ["operator@example.com"],
+            )
+
+    async def test_only_upcoming_rehearsals_and_retreats_in_cycle_are_listed(self):
+        forecast = (
+            'Forecast\r,Rehearsal,Thursday Rehearsal,"Fall Retreat, Day 1",Rehearsal - Canceled,'
+            'CANCELLED Retreat,Concert,Rehearsal,Rehearsal\r'
+            ',10-07-2026,10-08-2026,10-17-2026,10-22-2026,10-24-2026,10-30-2026,10-31-2026,11-01-2026\r'
+            'Ben Bass,,,,,,,,\r'
+        )
+        with patch(__name__ + ".PROJECTED", forecast):
+            await self.run_function("trigger_member_nags")
+        self.assert_sent("Ben, please mark your Cantori attendance", ["ben@example.com"], [ATTENDANCE, SENDER])
+        bullets = BeautifulSoup(self.sent[0]["body"]["content"], "html.parser").select_one("ul").select("li")
+        self.assertEqual([li.get_text() for li in bullets], ["2026-10-08", "2026-10-17", "2026-10-31"])
+
+    async def test_no_rehearsals_or_no_rows_produces_no_reminders(self):
+        for title in ("Concert", "Cancelled Rehearsal", "No Rehearsal", "Meeting"):
+            forecast = f"Forecast\r,{title}\r,10-15-2026\rBen Bass,\r"
+            with self.subTest(title=title), patch(__name__ + ".PROJECTED", forecast):
+                self.sent.clear()
+                await self.run_function("trigger_member_nags")
+                self.assertEqual(len(self.sent), 0)
+        with patch(__name__ + ".PROJECTED", "Forecast\r,Rehearsal\r,10-15-2026\r"):
+            await self.run_function("trigger_member_nags")
+        self.assertEqual(len(self.sent), 0)
+
+    async def test_malformed_address_suppressed_before_redirection(self):
+        self.redirect_emails_to("operator@example.com")
+        with patch(__name__ + "._email", return_value="bad@example..com"):
+            await self.run_function("trigger_member_nags")
+        self.assertEqual(len(self.sent), 0)
+
+
+class AttendanceSourceTests(EndToEndTestCase):
+    async def test_incomplete_monday_roster_stops_before_attendance_lookup(self):
+        paged = _roster_board()
+        paged["items_page"]["cursor"] = "more"
+        incomplete = _roster_board()
+        incomplete["items_page"]["items"][0]["column_values"].pop()
+        omitted_cycle = _roster_board()
+        omitted_cycle["columns"].append({"title": CYCLES[0], "settings_str": "{}"})
+        for item in omitted_cycle["items_page"]["items"]:
+            item["column_values"].pop(3)
+        short = _roster_board()
+        short["items_count"] = len(ROSTER)
+        short["items_page"]["items"].pop()
+        truncated = _roster_board()
+        truncated["items_page"]["items"] = truncated["items_page"]["items"][:1] * 500
+        for problem, status, board in (
+            ("HTTP partial", 206, _roster_board()),
+            ("GraphQL errors", 200, _roster_board()),
+            ("cursor", 200, paged),
+            ("page limit", 200, truncated),
+            ("missing column", 200, incomplete),
+            ("missing cycle", 200, omitted_cycle),
+            ("item count", 200, short),
+            ("empty", 200, {"columns": _roster_board()["columns"], "items_page": {"items": []}}),
+            ("missing page", 200, {"columns": _roster_board()["columns"]}),
+        ):
+            result = {"data": {"boards": [board]}}
+            if problem == "GraphQL errors":
+                result["errors"] = [{"message": "partial response"}]
+            for name in ("trigger_attendance_report", "trigger_member_nags"):
+                with self.subTest(problem=problem, name=name):
+                    self.sent.clear()
+                    self.calls.clear()
+                    self.route("POST", "api.monday.com/v2", web.json_response(result, status=status))
+                    with self.assertRaises(ValueError):
+                        await self.run_function(name)
+                    self.assertEqual(self.calls_to(CHOIRGENIUS), [])
+                    self.assertEqual(len(self.sent), 0)
+
+    async def test_roster_query_requests_pagination_and_rejects_http_failure(self):
+        self.route("POST", "api.monday.com/v2", web.Response(status=503))
+        with self.assertRaises(httpx.HTTPStatusError):
+            await self.run_function("trigger_attendance_report")
+        query = self.calls_to("api.monday.com", "POST")[0].json["query"]
+        self.assertIn("items_count", query)
+        self.assertIn("cursor", query)
+        self.assertEqual(self.calls_to(CHOIRGENIUS), [])
+        self.assertEqual(len(self.sent), 0)
+
+    async def test_failed_and_partial_choirgenius_responses_never_send(self):
+        for method in ("GET", "POST"):
+            self.route("GET", f"{CHOIRGENIUS}/report/attendance_grid_forecast_report", self._report_form)
+            for status, error in ((206, ValueError), (503, httpx.HTTPStatusError)):
+                with self.subTest(method=method, status=status):
+                    self.sent.clear()
+                    def failed_response(call: Call, code=status):
+                        body = self._report_form(call) if call.method == "GET" else PROJECTED
+                        return web.Response(text=body, status=code)
+
+                    self.route(method, f"{CHOIRGENIUS}/report/attendance_grid_forecast_report", failed_response)
+                    with self.assertRaises(error):
+                        await self.run_function("trigger_member_nags")
+                    self.assertEqual(len(self.sent), 0)
+
+    async def test_truncated_rows_and_nonzero_marks_that_round_to_zero_never_send(self):
+        for source, name, csv in (
+            ("ACTUAL", "trigger_attendance_report", ACTUAL.replace("Sam Soprano,1,0,", "Sam Soprano,1,0")),
+            ("ACTUAL", "trigger_attendance_report", ACTUAL.replace("Sam Soprano,1,0,", "Sam Soprano,1,0,1e-400")),
+            ("PROJECTED", "trigger_member_nags", PROJECTED.replace("Sam Soprano,1,0,,,", "Sam Soprano,1,0,,")),
+        ):
+            with self.subTest(source=source), patch(f"{__name__}.{source}", csv):
+                self.sent.clear()
+                with self.assertRaises(ValueError):
+                    await self.run_function(name)
+                self.assertEqual(len(self.sent), 0)

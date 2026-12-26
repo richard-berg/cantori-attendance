@@ -12,24 +12,28 @@ ROSTER_BOARD_ID = "18414062540"
 AUDITION_BOARD_ID = "3767283316"
 
 
+def _roster_key(title: str) -> str | date:
+    """Concert columns may name a range such as Oct 30-31, 2026."""
+    try:
+        if "-" in title:
+            first_date = title[title.index(" ") + 1 : title.index("-") + 1]
+            end = title.replace(first_date, "")
+        else:
+            end = title
+        return datetime.strptime(end, r"%b %d, %Y").date()
+    except ValueError:
+        return title
+
+
 def _parse_roster_item(
     board_item: dict[str, Any], voice_part_metadata: dict[str, dict[str, str]]
 ) -> dict[str | date, str]:
     ret: dict[str | date, str] = {"Name": board_item["name"]}
     for column_value in board_item["column_values"]:
-        field = column_value["column"]["title"]
-        try:
-            if "-" in field:
-                first_date = field[field.index(" ") + 1 : field.index("-") + 1]
-                parse_me = field.replace(first_date, "")
-            else:
-                parse_me = field
-
-            # might raise
-            cycle_end = datetime.strptime(parse_me, r"%b %d, %Y").date()
-            ret[cycle_end] = column_value["text"]
-        except ValueError:
-            ret[field] = column_value["text"]
+        key = _roster_key(column_value["column"]["title"])
+        if key in ret:
+            raise ValueError("Ambiguous Monday roster column")
+        ret[key] = column_value["text"]
 
     voice_part = ret["Voice Part"]
     ret.update(voice_part_metadata[voice_part])  # type: ignore
@@ -37,12 +41,36 @@ def _parse_roster_item(
 
 
 def _parse_roster_query(json_response) -> pandas.DataFrame:
-    voice_part_metadata = _parse_voice_part_column(json_response)
-    items = json_response["data"]["boards"][0]["items_page"]["items"]
+    # A partial board can otherwise look like a complete, smaller roster.
+    try:
+        boards = json_response["data"]["boards"]
+        if len(boards) != 1:
+            raise ValueError
+        board = boards[0]
+        page = board["items_page"]
+        items = page["items"]
+        if not isinstance(items, list) or not items or page.get("cursor") is not None:
+            raise ValueError
+        if len(items) >= 500 and "cursor" not in page:
+            raise ValueError
+        count = board.get("items_count", len(items))
+        if type(count) is not int or count != len(items):
+            raise ValueError
 
-    roster = []
-    for item in items:
-        roster.append(_parse_roster_item(item, voice_part_metadata))
+        voice_part_metadata = _parse_voice_part_column(json_response)
+        roster = [_parse_roster_item(item, voice_part_metadata) for item in items]
+        required = {"Name", "Voice Part", "Email", "Chorus Emails", "sort_key", "color"}
+        columns = roster[0].keys()
+        if not required.issubset(columns) or not any(isinstance(c, date) for c in columns):
+            raise ValueError
+        # A truncated response can omit the same concert from every item.
+        declared = {_roster_key(column["title"]) for column in board["columns"]}
+        if any(isinstance(key, date) and key not in columns for key in declared):
+            raise ValueError
+        if any(row.keys() != columns for row in roster):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, StopIteration):
+        raise ValueError("Incomplete Monday roster") from None
     return pandas.DataFrame.from_records(roster)
 
 
@@ -88,7 +116,9 @@ async def get_monday_roster(api_key: str) -> pandas.DataFrame:
               title
               settings_str
             }
+            items_count
             items_page(limit:500) {
+                cursor
                 items {
                     name
                     column_values {
@@ -137,4 +167,10 @@ async def _query_monday(api_key: str, board_id: str, graphql_query: str) -> Any:
     outer_json = {"query": graphql_query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
-    return json.loads(response.text)
+    response.raise_for_status()
+    if response.status_code == httpx.codes.PARTIAL_CONTENT:
+        raise ValueError("Incomplete Monday response")
+    result = json.loads(response.text)
+    if not isinstance(result, dict) or result.get("errors") or not result.get("data"):
+        raise ValueError("Incomplete Monday query")
+    return result

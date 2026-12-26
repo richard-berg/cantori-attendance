@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup
 from attendance_report import generate_attendance_report
 from choirgenius import EVENT_WEIGHTS, RETREAT_WEIGHT, ChoirGenius
 from consistency_report import generate_consistency_report
+from member_nags import generate_member_nags
 from projected_report import generate_projected_attendance_report
 
 
@@ -340,3 +341,186 @@ class PartialAttendanceTests(TestCase):
         self.assertEqual(projected.loc[0, "Concerts_Marked_Singing"], 1)
         self.assertTrue(worth_sending)
         self.assertIn("Partial Singer", email.body)
+
+
+class AttendanceEvidenceTests(TestCase):
+    first = date(2026, 10, 1)
+    today = date(2026, 10, 8)
+    future = date(2026, 10, 15)
+    end = date(2026, 10, 31)
+
+    def setUp(self):
+        self.roster = pandas.DataFrame({
+            "Name": ["Test Singer", "Other Singer"],
+            self.end: ["Yes", "Partial"],
+            "Chorus Emails": ["Yes", "Yes"],
+            "Voice Part": ["Alto", "Tenor"],
+            "sort_key": [1, 2],
+            "color": ["red", "blue"],
+            "Email": ["test@example.com", "other@example.com"],
+        })
+        self.actual = pandas.DataFrame({
+            "Name": self.roster.Name, self.first: [0, 1], self.today: [0, 1],
+        })
+        self.plans = self.actual.copy()
+        self.plans[self.future] = [0, 1]
+
+    def report(self):
+        return generate_attendance_report(
+            self.actual, self.plans, self.roster, self.today, self.first, self.end
+        )
+
+    def reminders(self):
+        return list(generate_member_nags(self.plans, self.roster, self.end))
+
+    def assert_no_warning(self):
+        email, eligible = self.report()
+        if email is None:
+            self.assertFalse(eligible)
+            return
+        text = BeautifulSoup(email.body, "html.parser").get_text(" ", strip=True)
+        for warning in ("AWOL", "Marked", "confirm who was truly absent", "2nd absence", "Test Singer"):
+            self.assertNotIn(warning, text)
+
+    def test_unmatched_rows_do_not_prove_absence(self):
+        for key in ("actual", "plans"):
+            original = getattr(self, key)
+            with self.subTest(key=key):
+                setattr(self, key, original.iloc[1:].copy())
+                self.assert_no_warning()
+                self.assertEqual(self.reminders(), [])
+            setattr(self, key, original)
+
+    def test_missing_grid_or_missing_historical_date(self):
+        for key in ("actual", "plans"):
+            original = getattr(self, key)
+            for frame in (pandas.DataFrame(), original.iloc[:0], original[["Name"]], original.drop(columns=self.first)):
+                with self.subTest(key=key, columns=list(frame.columns)):
+                    setattr(self, key, frame)
+                    self.assert_no_warning()
+            setattr(self, key, original)
+        self.plans = self.plans.drop(columns=self.today)
+        self.assert_no_warning()
+
+    def test_missing_roster_or_forecast_cannot_generate_reminders(self):
+        self.plans[self.future] = [None, 1]
+        for key in ("roster", "plans"):
+            original = getattr(self, key)
+            for frame in (pandas.DataFrame(), original[["Name"]], original.iloc[:0], original.assign(Name="")):
+                with self.subTest(key=key, columns=list(frame.columns)):
+                    setattr(self, key, frame)
+                    self.assertEqual(self.reminders(), [])
+                    self.assert_no_warning()
+            setattr(self, key, original)
+
+    def test_duplicate_and_blank_names_are_not_join_keys(self):
+        self.plans[self.future] = [None, 1]
+        for key in ("actual", "roster", "plans"):
+            original = getattr(self, key)
+            with self.subTest(key=key):
+                setattr(self, key, pandas.concat([original, original.iloc[:1]], ignore_index=True))
+                self.assert_no_warning()
+                if key != "actual":
+                    self.assertEqual(self.reminders(), [])
+            setattr(self, key, original)
+        for source in (self.plans, self.actual, self.roster):
+            source.loc[0, "Name"] = "  "
+        self.assert_no_warning()
+        self.assertEqual(self.reminders(), [])
+
+    def test_invalid_mark_or_date_is_not_a_blank(self):
+        self.plans[self.future] = [None, 1]
+        for value in (False, -1, 2, "N/A", 0.3):
+            with self.subTest(value=value):
+                self.plans[self.today] = [value, 1]
+                self.assert_no_warning()
+                self.assertEqual(self.reminders(), [])
+        self.plans[self.today] = [0, 1]
+        self.actual[self.first] = [-1, 1]
+        self.assert_no_warning()
+        self.plans[datetime(2026, 10, 9)] = None
+        self.assertEqual(self.reminders(), [])
+
+    def test_invalid_or_inconsistent_retreat_weights_cannot_escalate(self):
+        for weight in (True, 0, 5, RETREAT_WEIGHT):
+            with self.subTest(weight=weight):
+                self.actual.attrs[EVENT_WEIGHTS] = {self.first: weight}
+                self.assert_no_warning()
+        self.actual.attrs[EVENT_WEIGHTS] = {self.first: 1}
+        self.plans.attrs[EVENT_WEIGHTS] = {self.first: RETREAT_WEIGHT}
+        self.assert_no_warning()
+
+    def test_complete_grid_and_legitimate_blank_on_repeated_reports(self):
+        email, eligible = self.report()
+        self.assertTrue(eligible)
+        text = BeautifulSoup(email.body, "html.parser").get_text(" ", strip=True)
+        self.assertIn("Test Singer Marked 2nd", text)
+        self.assertIn("Test Singer 3 2 0", text)
+        self.assertNotIn("AWOL", text)
+        self.assertEqual(self.reminders(), [])
+
+        self.actual = ChoirGenius._parse_csv_export(
+            None, "Attendance\r,Retreat,Rehearsal\r,10-01-2026,10-08-2026\rTest Singer,0,\rOther Singer,1,1\r"
+        )
+        self.plans.attrs[EVENT_WEIGHTS] = {self.first: RETREAT_WEIGHT}
+        self.plans[self.today] = [None, 1]
+        for _ in range(2):
+            email, eligible = self.report()
+            self.assertTrue(eligible)
+            self.assertEqual(self.actual.Absences.tolist(), [3, 0])
+            text = BeautifulSoup(email.body, "html.parser").get_text(" ", strip=True)
+            self.assertIn("Test Singer AWOL? 3rd", text)
+            self.assertIn("3rd absence", text)
+            self.assertIn("Test Singer 4 3 0", text)
+
+    def test_expired_plans_are_not_actual_absences(self):
+        email, eligible = generate_attendance_report(
+            self.actual, self.plans, self.roster, date(2026, 10, 16), self.first, self.end
+        )
+        self.assertFalse(eligible)
+        self.assertEqual(email.subject, "Attendance Report for 2026-10-08")
+        self.assertEqual(self.plans.Absences.tolist(), [0, 0])
+        self.assertNotIn("Test Singer 3 2 0", BeautifulSoup(email.body, "html.parser").get_text(" ", strip=True))
+
+    def test_blank_roster_dates_do_not_trigger_or_appear_in_reminders(self):
+        self.roster[date(2026, 9, 25)] = None
+        self.roster[date(2026, 12, 20)] = None
+        self.roster["Unrelated"] = None
+        self.plans[self.today] = [0.5, 1]
+        self.assertEqual(self.reminders(), [])
+        self.plans[self.future] = [None, 1]
+        messages = self.reminders()
+        self.assertEqual([m.to for m in messages], [("test@example.com",)])
+        bullets = BeautifulSoup(messages[0].body, "html.parser").select_one("ul").select("li")
+        self.assertEqual([li.get_text() for li in bullets], [str(self.future)])
+
+    def test_reminder_requires_one_valid_address(self):
+        self.plans[self.future] = [None, 1]
+        for address in (
+            None, "", " ", "missing", "a@b@c.com", "a@example..com", "a@-example.com",
+            ".a@example.com", "a..b@example.com", "a@example.com,b@example.com", "a@\nexample.com",
+        ):
+            with self.subTest(address=address):
+                self.roster.loc[0, "Email"] = address
+                self.assertEqual(self.reminders(), [])
+        self.roster.loc[0, "Email"] = "zoë+test@sub.example.com"
+        self.assertEqual([m.to for m in self.reminders()], [("zoë+test@sub.example.com",)])
+
+    def test_truncated_or_malformed_csv_is_not_a_blank_mark(self):
+        header = "Attendance\r,Rehearsal,Rehearsal\r,10-01-2026,10-08-2026\r"
+        for row in (
+            "Test Singer,0", "Test Singer,0,N/A", "Test Singer,0,-1", "Test Singer,0,0,1",
+            "Test Singer,0,-1e-400", "Test Singer,0,1e-400", "Test Singer,0,0.50000000000000001",
+        ):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                ChoirGenius._parse_csv_export(None, header + row + "\r")
+
+    def test_duplicate_dates_and_partial_headers_are_incomplete(self):
+        for titles, dates in (
+            (",Rehearsal,Rehearsal", ",10-08-2026,10-08-2026"),
+            (",Rehearsal", ",10-01-2026,10-08-2026"),
+            (",Rehearsal,Rehearsal", ",10-01-2026,"),
+            (",Rehearsal,", ",10-01-2026,10-08-2026"),
+        ):
+            with self.subTest(titles=titles, dates=dates), self.assertRaises(ValueError):
+                ChoirGenius._parse_csv_export(None, f"Attendance\r{titles}\r{dates}\rTest Singer,0,\r")
