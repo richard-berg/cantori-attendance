@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
+from html import escape
 from typing import Iterable, List, Tuple
 
 import numpy as np
@@ -78,7 +79,14 @@ def format_mismatch_table(singers: pandas.DataFrame, monday_col: str, choirgeniu
         return "None"
 
     df = df.rename(columns={monday_col: "Monday", choirgenius_col: "ChoirGenius"})
-    return _table(df, columns=["Name", "Monday", "ChoirGenius"], headers=True)
+    columns = ["Name", "Monday", "ChoirGenius"]
+    # Multiple auditions can repeat a mismatch. Keep distinct mailto links on singer names.
+    row_key = [*columns, "Email"] if "Email" in df.columns else columns
+    return _table(df.drop_duplicates(subset=row_key), columns=columns, headers=True)
+
+
+def _singer_link(name: object, email: object, style: str) -> str:
+    return f'<a href="mailto:{escape(str(email))}" style="{escape(style)}">{escape(str(name))}</a>'
 
 
 def format_singers_oneline(singers: pandas.DataFrame) -> str:
@@ -94,7 +102,7 @@ def format_singers_oneline(singers: pandas.DataFrame) -> str:
             border: 1px;
             padding: 0.5rem 1rem;
         """
-        return f'<a href="mailto:{row["Email"]}" style="{style}">{row["Name"]}</a>'
+        return _singer_link(row["Name"], row["Email"], style)
 
     htmls = singers.apply(link_email_and_highlight_section, axis=1)
     return "\n".join(htmls.to_list())
@@ -215,15 +223,15 @@ def _table(
             # bold looks poor as white-on-color, so section-highlighted cells stay normal weight
             weight = "bold" if j == 0 and not highlight else "normal"
 
-            if col == "Name" and "Email" in col_map:
-                link_color = "color: white;" if highlight else ""
-                cell_value = f"""
-                <a href="mailto:{row[col_map["Email"]]}" style="text-decoration:none; {link_color}">
-                    {row[col_map["Name"]]}
-                </a>
-                """
-            else:
-                cell_value = row[col_map[col]]
+            cell_value = row[col_map[col]]
+            if col == "Name":
+                if "Email" in col_map:
+                    link_color = "color: white;" if highlight else ""
+                    cell_value = _singer_link(
+                        cell_value, row[col_map["Email"]], f"text-decoration:none; {link_color}"
+                    )
+                else:
+                    cell_value = escape(str(cell_value))
 
             if col == "Name" and highlight:
                 cell_style = f"""
