@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date
 from unittest import TestCase
 
@@ -202,6 +203,36 @@ class LookingAheadReportTests(TestCase):
                         returning_note=returning_note,
                         joining_note=joining_note,
                     )
+
+    def test_past_welcome_date_with_a_late_returner(self):
+        data = _data(date(2026, 10, 18))
+        on_final = replace(data, today=FINAL, roster=data.roster[data.roster.Name != "Returning Member"])
+        welcomes, due = generate_welcome_emails(on_final)
+        self.assertTrue(due)
+        self.assertEqual([email.to for email in welcomes], [("joining@example.com",)])
+
+        report, send_report = generate_looking_ahead_report(data)
+        welcomes, send_welcomes = generate_welcome_emails(data)
+        self.assertFalse(send_report)
+        self.assertFalse(send_welcomes)
+        self.assertEqual([email.to for email in welcomes], [("returning@example.com",), ("joining@example.com",)])
+        note = f"The scheduled date for welcome notes was {FINAL}."
+        self._assert_welcome_sections(
+            report.body, returners=["Returning Member"], returning_note=note, joining_note=note
+        )
+        self.assertNotIn("emailed a welcome note", report.body)
+
+    def test_past_welcome_date_omitted_for_unreachable_group(self):
+        data = _data(date(2026, 10, 18))
+        data.roster.loc[data.roster.Name == "Joining Auditionee", "Email"] = None
+
+        report, _ = generate_looking_ahead_report(data)
+        self._assert_welcome_sections(
+            report.body,
+            returners=["Returning Member"],
+            returning_note=f"The scheduled date for welcome notes was {FINAL}.",
+            joining_note=None,
+        )
 
     def test_welcome_note_counts_only_reachable_returners(self):
         data = _data(FINAL)
