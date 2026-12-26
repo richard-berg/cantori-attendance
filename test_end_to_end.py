@@ -11,6 +11,7 @@ from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
 import azure.functions as func
+import httpx
 from aiohttp import web
 from azure.functions.http import HttpResponseConverter
 from azure.functions.timer import TimerRequest
@@ -509,3 +510,65 @@ class ReportTests(EndToEndTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Current UTC time: 2026-10-09 02:00:00+00:00", response.get_body().decode())
         self.assertIn("Current NYC time: 2026-10-08 22:00:00-04:00", response.get_body().decode())
+
+
+class IncompleteAttendanceTests(EndToEndTestCase):
+    async def test_unmatched_actual_does_not_add_an_absence_or_follow_up(self):
+        with patch(__name__ + ".ACTUAL", ACTUAL.replace("Sam Soprano,1,0,\r", "")):
+            await self.run_function("trigger_attendance_report")
+        report = self.assert_sent("Attendance Report for 2026-10-08", [ATTENDANCE, SENDER, SECTION_LEADERS])
+        self.assertEqual(report["Absence details:"], ["Zoë Alto Marked 3rd"])
+        self.assertEqual(report["This Week (2026-10-08)"][-1], "2 1 1")
+        self.assertEqual(report["At risk (3+ projected absences):"][-1], "Zoë Alto 4 3 0")
+        self.assertNotIn("AWOL", self.sent[0]["body"]["content"])
+
+    async def test_unmatched_forecast_only_reminds_matched_singers(self):
+        forecast = PROJECTED.replace("Sam Soprano,1,0,,,\r", "")
+        with patch(__name__ + ".PROJECTED", forecast):
+            await self.run_function("trigger_member_nags")
+            self.assert_sent(
+                "Tess, please mark your Cantori attendance", ["tess@example.com"], [ATTENDANCE, SENDER]
+            )
+            self.sent.clear()
+            self.redirect_emails_to("operator@example.com")
+            req = func.HttpRequest("POST", "https://localhost/api", body=b"")
+            await self.run_function("post_member_nags", req=req)
+            self.assert_sent(
+                f"[To: tess@example.com; Cc: {ATTENDANCE}, {SENDER}] Tess, please mark your Cantori attendance",
+                ["operator@example.com"],
+            )
+
+    async def test_reminders_only_list_rehearsals_from_local_today_through_cycle_end(self):
+        forecast = (
+            "Forecast\r,Rehearsal,Rehearsal,Rehearsal,Rehearsal\r"
+            ",10-07-2026,10-08-2026,10-31-2026,11-01-2026\rBen Bass,,,,\r"
+        )
+        with patch(__name__ + ".PROJECTED", forecast):
+            await self.run_function("trigger_member_nags")
+        self.assert_sent("Ben, please mark your Cantori attendance", ["ben@example.com"], [ATTENDANCE, SENDER])
+        bullets = BeautifulSoup(self.sent[0]["body"]["content"], "html.parser").select_one("ul").select("li")
+        self.assertEqual([li.get_text() for li in bullets], ["2026-10-08", "2026-10-31"])
+
+    async def test_no_mail_for_empty_or_truncated_exports(self):
+        header = "Attendance\r,Rehearsal\r,10-08-2026\r"
+        for source, trigger in (("ACTUAL", "trigger_attendance_report"), ("PROJECTED", "trigger_member_nags")):
+            with self.subTest(source=source), patch(__name__ + "." + source, header):
+                await self.run_function(trigger)
+                self.assertEqual(len(self.sent), 0)
+            with self.subTest(source=source), patch(__name__ + "." + source, header + "Sam Soprano\r"):
+                with self.assertRaises(ValueError):
+                    await self.run_function(trigger)
+                self.assertEqual(len(self.sent), 0)
+
+    async def test_failed_or_partial_export_cannot_send_reminders(self):
+        for status, error in ((206, ValueError), (503, httpx.HTTPStatusError)):
+            with self.subTest(status=status):
+                def failed_export(call: Call, code=status):
+                    response = self._report_export(call)
+                    response.set_status(code)
+                    return response
+
+                self.route("POST", f"{CHOIRGENIUS}/report/attendance_grid_forecast_report", failed_export)
+                with self.assertRaises(error):
+                    await self.run_function("trigger_member_nags")
+                self.assertEqual(len(self.sent), 0)
