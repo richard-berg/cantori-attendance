@@ -585,8 +585,8 @@ class ConcertConsistencyTests(TestCase):
         self.active = pandas.DataFrame(
             {"whole_name": names, "primary_email": emails, "voice_part": "Soprano"}
         )
-        projected = pandas.DataFrame({"Name": names})
-        self.args = (roster, candidates, self.active, projected, "2026-27", cycle_to, datetime(2026, 9, 24))
+        self.projected = pandas.DataFrame({"Name": names})
+        self.args = (roster, candidates, self.active, self.projected, "2026-27", cycle_to, datetime(2026, 9, 24))
 
     def assert_no_concert_issues(self, soup):
         section = soup.find("h1", string="Concert Attendance Issues").parent
@@ -599,6 +599,35 @@ class ConcertConsistencyTests(TestCase):
 
                 self.assertFalse(worth_sending)
                 self.assert_no_concert_issues(BeautifulSoup(email.body, "html.parser"))
+
+    def test_partial_roster_warning_requires_all_present_or_all_absent(self):
+        for first, second, expect_warning in (
+            (1, None, False),
+            (0.5, None, False),
+            (0, None, False),
+            (None, None, False),
+            (1, 0, False),
+            (1, 1, True),
+            (1, 0.5, True),
+            (0, 0, True),
+        ):
+            self.projected[date(2026, 10, 30)] = pandas.array([1, first, None, 0], dtype="Float64")
+            self.projected[date(2026, 10, 31)] = pandas.array([1, second, None, 0], dtype="Float64")
+            for invocation in range(2):
+                with self.subTest(marks=(first, second), invocation=invocation):
+                    email, worth_sending = generate_consistency_report(*self.args)
+
+                    soup = BeautifulSoup(email.body, "html.parser")
+                    heading = soup.find(
+                        "h2", string="Roster status is 'Partial', but marked something else for October concerts"
+                    )
+                    self.assertEqual(
+                        heading.find_next_sibling("p").get_text(strip=True),
+                        "Blair" if expect_warning else "None",
+                    )
+                    self.assertEqual(worth_sending, expect_warning)
+                    self.assertEqual(email.to, self.recipients)
+                    self.assertEqual(email.cc, ())
 
     def test_voice_mismatch_without_concert_dates(self):
         self.active.loc[0, "voice_part"] = "Alto"
