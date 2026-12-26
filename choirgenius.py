@@ -80,7 +80,7 @@ class ChoirGenius:
             "attendance_grid_report", date_from, date_to, EventType.REHEARSAL
         )
         df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        return _drop_events_outside_range(df, date_from, date_to)
 
     async def get_projected_attendance(
         self, date_from: date, date_to: date, event_type: EventType
@@ -89,7 +89,7 @@ class ChoirGenius:
             "attendance_grid_forecast_report", date_from, date_to, event_type
         )
         df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        return _drop_events_outside_range(df, date_from, date_to)
 
     async def _fetch_csv_report(
         self, report: str, date_from: date, date_to: date, event_type: EventType
@@ -103,7 +103,7 @@ class ChoirGenius:
         hidden_fields = {str(i.attrs["name"]): str(i.attrs["value"]) for i in hidden_inputs}
 
         # CG has flip-flopped between closed and half-open date ranges, so always
-        # over-fetch by a day; callers drop anything after date_to.
+        # over-fetch by a day. Callers trim the export to the requested dates.
         range_end = date_to + timedelta(days=1)
 
         data = {
@@ -135,9 +135,9 @@ class ChoirGenius:
         return df
 
 
-def _drop_events_after(df: pandas.DataFrame, date_to: date) -> pandas.DataFrame:
-    late = [c for c in df.columns if isinstance(c, date) and c > date_to]
-    weights = {d: w for d, w in df.attrs.get(EVENT_WEIGHTS, {}).items() if d <= date_to}
-    df = df.drop(columns=late)
-    df.attrs[EVENT_WEIGHTS] = weights
+def _drop_events_outside_range(df: pandas.DataFrame, date_from: date, date_to: date) -> pandas.DataFrame:
+    outside = [c for c in df.columns if isinstance(c, date) and not date_from <= c <= date_to]
+    weights = df.attrs.get(EVENT_WEIGHTS, {})
+    df = df.drop(columns=outside)
+    df.attrs[EVENT_WEIGHTS] = {d: w for d, w in weights.items() if d in df.columns}
     return df

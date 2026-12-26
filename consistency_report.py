@@ -64,9 +64,10 @@ def generate_consistency_report(
     email_mismatch = format_mismatch_table(join, "Email", "primary_email")
     voice_mismatch = format_mismatch_table(join, "Voice Part", "voice_part")
 
-    marked_no = join.Concerts_Marked_Absent == len(concerts)
+    has_concerts = bool(concerts)
+    marked_no = has_concerts & (join.Concerts_Marked_Absent == len(concerts))
     marked_partial = (join.Concerts_Marked_Absent > 0) & ~marked_no
-    marked_yes = join.Concerts_Marked_Singing == len(concerts)
+    marked_yes = has_concerts & (join.Concerts_Marked_Singing == len(concerts))
     marked_something = (join.Concerts_Marked_Absent + join.Concerts_Marked_Singing) > 0
     marked_no_but_might_sing = marked_no & might_sing_this_cycle
     marked_partial_but_not_partial = marked_partial & ~join[cycle_to].isin(PARTIAL_STATES)
