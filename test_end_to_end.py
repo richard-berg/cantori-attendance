@@ -747,6 +747,18 @@ class TimerRedirectTests(EndToEndTestCase):
         for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
             self.assert_message(message, subject, [to], staff)
 
+    async def test_forced_looking_ahead_report_after_welcome_date(self):
+        self.set_time(self.final_send + real.timedelta(days=1))
+        await self.run_function("trigger_looking_ahead")
+        self.assertEqual(self.sent, [])
+
+        req = func.HttpRequest("POST", "https://localhost/api/looking_ahead_report", body=b"")
+        await self.run_function("post_looking_ahead_report", req=req)
+        self.assert_sent("Looking ahead to December (as of 2026-10-18)", list(self.looking_ahead_to), [])
+        content = self.sent[0]["body"]["content"]
+        self.assertEqual(content.count("The scheduled date for welcome notes was 2026-10-17."), 2)
+        self.assertNotIn("emailed a welcome note", content)
+
     async def test_redirect_out_of_season_error(self):
         self.redirect_emails_to(self.redirect)
         self.set_time(self.after_season)
