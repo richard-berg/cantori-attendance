@@ -254,6 +254,12 @@ class EndToEndTestCase(FakeCloudTestCase):
         self.sent.append(call.json["Message"])
         return web.Response(status=202)
 
+    def assert_looking_ahead_queries(self, invocations: int = 1) -> None:
+        self.assertCountEqual(
+            [call.json["variables"]["boardId"] for call in self.calls_to("api.monday.com", "POST")],
+            [monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID] * invocations,
+        )
+
     def assert_sent(self, subject: str, to: list[str], cc: list[str] = []) -> dict[str, list[str]]:
         """Asserts exactly one email went out; returns its sections"""
         self.assertEqual(len(self.sent), 1)
@@ -408,6 +414,7 @@ class LookingAheadScheduleTests(EndToEndTestCase):
 
         self.assert_sent("Looking ahead to December (as of 2026-10-13)", list(self.staff), [])
         self.assertEqual(len(self.calls_to(GRAPH)), 1)
+        self.assert_looking_ahead_queries()
 
     async def test_final_cycle_suppresses_timers_and_forced_posts(self):
         # Two weeks before March 14, both the report and welcomes would normally be due.
@@ -417,8 +424,9 @@ class LookingAheadScheduleTests(EndToEndTestCase):
             item["column_values"].extend(_columns(**{"Jul 1, 2027": "Yes"}))
         self._patch(patch(f"{__name__}._roster_board", return_value=board))
 
-        for _ in range(2):
+        for invocation in (1, 2):
             await self.run_function("trigger_looking_ahead")
+            self.assert_looking_ahead_queries(invocation)
         self.assertEqual(len(self.calls_to(GRAPH)), 0)
 
         for name in ("looking_ahead_report", "welcome_emails"):
@@ -836,6 +844,36 @@ class TimerRedirectTests(EndToEndTestCase):
         await self.run_function("trigger_attendance_report")
         self.assert_sent("Attendance Report for 2026-10-08", list(self.attendance_to))
 
+    async def test_looking_ahead_cycle_error_once_per_timer_invocation(self):
+        self.set_time(self.after_season)
+        for invocation in (1, 2):
+            await self.run_function("trigger_looking_ahead")
+
+            self.assertEqual(len(self.sent), invocation)
+            self.assert_message(self.sent[-1], "Error generating report", [self.maintainer], [])
+            self.assertIn("Today isn't part of the season", self.sent[-1]["body"]["content"])
+            self.assert_looking_ahead_queries(invocation)
+            self.assertEqual(len(self.calls_to(CHOIRGENIUS)), 0)
+
+    async def test_redirect_looking_ahead_cycle_error(self):
+        self.redirect_emails_to(self.redirect)
+        self.set_time(self.after_season)
+        await self.run_function("trigger_looking_ahead")
+
+        self.assert_sent(f"[To: {self.maintainer}] Error generating report", [self.redirect], [])
+        self.assert_looking_ahead_queries()
+
+    async def test_looking_ahead_posts_each_report_a_cycle_error(self):
+        self.set_time(self.after_season)
+        for invocation, name in enumerate(("looking_ahead_report", "welcome_emails"), start=1):
+            req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+            response = await self.run_function(f"post_{name}", req=req)
+            self.assertIsNotNone(response)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(len(self.sent), invocation)
+            self.assert_message(self.sent[-1], "Error generating report", [self.maintainer], [])
+            self.assert_looking_ahead_queries(invocation)
+
     async def test_redirect_final_looking_ahead_timer(self):
         self.redirect_emails_to(self.redirect)
         self.set_time(self.final_send)
@@ -848,6 +886,7 @@ class TimerRedirectTests(EndToEndTestCase):
         )
         for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
             self.assert_message(message, f"[To: {to}; Cc: {staff}] {subject}", [self.redirect], [])
+        self.assert_looking_ahead_queries()
 
     async def test_whitespace_redirect_final_looking_ahead_timer(self):
         self.redirect_emails_to(self.whitespace)
@@ -859,6 +898,49 @@ class TimerRedirectTests(EndToEndTestCase):
         self.assert_message(self.sent[0], "Looking ahead to December (as of 2026-10-17)", staff, [])
         for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
             self.assert_message(message, subject, [to], staff)
+        self.assert_looking_ahead_queries()
+        self.assertCountEqual(
+            [call.url.name for call in self.calls_to(CHOIRGENIUS, "POST")],
+            [
+                "login",
+                "g4datatables_ajax_data_router",
+                "attendance_grid_forecast_report",
+                "attendance_grid_forecast_report",
+            ],
+        )
+
+    def assert_report_and_welcomes(self, report_date: str) -> None:
+        staff = list(self.looking_ahead_to)
+        self.assertEqual(len(self.sent), 4)
+        self.assert_message(self.sent[0], f"Looking ahead to December (as of {report_date})", staff, [])
+        for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
+            self.assert_message(message, subject, [to], staff)
+
+    async def test_looking_ahead_refreshes_at_new_york_midnight(self):
+        midnight = real.datetime(2026, 10, 18, 4, tzinfo=real.timezone.utc)
+        self.set_time(midnight - real.timedelta(minutes=1))
+        await self.run_function("trigger_looking_ahead")
+        self.assert_looking_ahead_queries()
+        self.assert_report_and_welcomes("2026-10-17")
+
+        self.set_time(midnight)
+        await self.run_function("trigger_looking_ahead")
+        self.assert_looking_ahead_queries(2)
+        self.assertEqual(len(self.sent), 4)
+
+    async def test_looking_ahead_posts_force_only_the_requested_messages(self):
+        self.set_time(self.final_send - real.timedelta(days=1))
+        staff = list(self.looking_ahead_to)
+
+        req = func.HttpRequest("POST", "https://localhost/api/looking_ahead_report", body=b"")
+        await self.run_function("post_looking_ahead_report", req=req)
+        self.assert_sent("Looking ahead to December (as of 2026-10-16)", staff, [])
+        self.assert_looking_ahead_queries()
+
+        req = func.HttpRequest("POST", "https://localhost/api/welcome_emails", body=b"")
+        await self.run_function("post_welcome_emails", req=req)
+        self.assert_report_and_welcomes("2026-10-16")
+        self.assert_looking_ahead_queries(2)
 
     async def test_forced_looking_ahead_report_after_welcome_date(self):
         self.set_time(self.final_send + real.timedelta(days=1))
