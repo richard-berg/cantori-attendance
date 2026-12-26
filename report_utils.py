@@ -1,10 +1,13 @@
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
+from html import escape
 from typing import Iterable, List, Tuple
 
 import numpy as np
 import pandas
+
+import monday
 
 
 class MondayConcertState(Enum):
@@ -76,7 +79,14 @@ def format_mismatch_table(singers: pandas.DataFrame, monday_col: str, choirgeniu
         return "None"
 
     df = df.rename(columns={monday_col: "Monday", choirgenius_col: "ChoirGenius"})
-    return _table(df, columns=["Name", "Monday", "ChoirGenius"], headers=True)
+    columns = ["Name", "Monday", "ChoirGenius"]
+    # Multiple auditions can repeat a mismatch. Keep distinct mailto links on singer names.
+    row_key = [*columns, "Email"] if "Email" in df.columns else columns
+    return _table(df.drop_duplicates(subset=row_key), columns=columns, headers=True)
+
+
+def _singer_link(name: object, email: object, style: str) -> str:
+    return f'<a href="mailto:{escape(str(email))}" style="{escape(style)}">{escape(str(name))}</a>'
 
 
 def format_singers_oneline(singers: pandas.DataFrame) -> str:
@@ -92,7 +102,7 @@ def format_singers_oneline(singers: pandas.DataFrame) -> str:
             border: 1px;
             padding: 0.5rem 1rem;
         """
-        return f'<a href="mailto:{row["Email"]}" style="{style}">{row["Name"]}</a>'
+        return _singer_link(row["Name"], row["Email"], style)
 
     htmls = singers.apply(link_email_and_highlight_section, axis=1)
     return "\n".join(htmls.to_list())
@@ -141,6 +151,16 @@ def format_subtotals_table(df: pandas.DataFrame, indicators: dict[str, pandas.Se
 
     df = df[all_cols].groupby(groupby).sum().reset_index().sort_values("sort_key")
     return _table(df, columns=display_cols, headers=True, totals=True)
+
+
+def _merge_roster_and_projections(
+    roster: pandas.DataFrame, projected_attendance: pandas.DataFrame
+) -> pandas.DataFrame:
+    # Reserve date keys for rehearsal marks, even when a concert falls on the same day.
+    concerts = {c: f"{c}_roster" for c in roster.columns if isinstance(c, date)}
+    return roster.rename(columns=concerts).merge(
+        projected_attendance, on="Name", how="outer", indicator="projected"
+    )
 
 
 def _fill_and_sort(df: pandas.DataFrame) -> pandas.DataFrame:
@@ -203,15 +223,15 @@ def _table(
             # bold looks poor as white-on-color, so section-highlighted cells stay normal weight
             weight = "bold" if j == 0 and not highlight else "normal"
 
-            if col == "Name" and "Email" in col_map:
-                link_color = "color: white;" if highlight else ""
-                cell_value = f"""
-                <a href="mailto:{row[col_map["Email"]]}" style="text-decoration:none; {link_color}">
-                    {row[col_map["Name"]]}
-                </a>
-                """
-            else:
-                cell_value = row[col_map[col]]
+            cell_value = row[col_map[col]]
+            if col == "Name":
+                if "Email" in col_map:
+                    link_color = "color: white;" if highlight else ""
+                    cell_value = _singer_link(
+                        cell_value, row[col_map["Email"]], f"text-decoration:none; {link_color}"
+                    )
+                else:
+                    cell_value = escape(str(cell_value))
 
             if col == "Name" and highlight:
                 cell_style = f"""
@@ -304,7 +324,8 @@ def _wrap_body(body: str) -> str:
 
 
 def _footer() -> str:
-    return """
+    roster_url = f"https://cantorinewyork.monday.com/boards/{monday.ROSTER_BOARD_ID}"
+    return f"""
     <div style="font-size: 0.75rem">
         <p>
         This report was written by
@@ -316,7 +337,7 @@ def _footer() -> str:
             <li><a href="https://cantori.choirgenius.com/accounts/manage">https://cantori.choirgenius.com/accounts/manage</a></li>
             <li><a href="https://cantori.choirgenius.com/report/attendance_grid_report">https://cantori.choirgenius.com/report/attendance_grid_report</a></li>
             <li><a href="https://cantori.choirgenius.com/report/attendance_grid_forecast_report">https://cantori.choirgenius.com/report/attendance_grid_forecast_report</a></li>
-            <li><a href="https://cantorinewyork.monday.com/boards/9192120251/views/195540167">https://cantorinewyork.monday.com/boards/9192120251/views/195540167</a></li>
+            <li><a href="{roster_url}">{roster_url}</a></li>
             <li><a href="https://cantorinewyork.monday.com/boards/3767283316/views/111015403">https://cantorinewyork.monday.com/boards/3767283316/views/111015403</a></li>
         </ul>
     </div>

@@ -1,13 +1,273 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import TestCase
+from unittest.mock import patch
 
 import pandas
 from bs4 import BeautifulSoup
 
+import monday
 from attendance_report import generate_attendance_report
 from choirgenius import EVENT_WEIGHTS, RETREAT_WEIGHT, ChoirGenius
 from consistency_report import generate_consistency_report
 from projected_report import generate_projected_attendance_report
+from report_utils import _wrap_body, format_absence_totals, format_mismatch_table, format_singers_indented
+
+
+class SingerNameTests(TestCase):
+    name = """Alex & "Sam" <i>O'Neil</i> &amp; Co"""
+    address = '"alto &amp; one"@example.com'
+
+    def setUp(self):
+        self.singers = pandas.DataFrame([{"Name": self.name, "Email": self.address, "color": "blue"}])
+
+    def assert_singer_link(self, container):
+        self.assertEqual([tag.name for tag in container.find_all(True)], ["a"])
+        link = container.a
+        self.assertEqual(link.get_text(strip=True), self.name)
+        self.assertEqual(set(link.attrs), {"href", "style"})
+        self.assertEqual(link["href"], f"mailto:{self.address}")
+        self.assertIn("color: white;", link["style"])
+
+    def test_indented_list_preserves_literal_name_and_section_style(self):
+        soup = BeautifulSoup(format_singers_indented(self.singers), "html.parser")
+        self.assert_singer_link(soup.p)
+        self.assertIn("background-color: blue;", soup.a["style"])
+        self.assertIn("display: inline-block;", soup.a["style"])
+
+    def test_absence_table_preserves_literal_name_and_emphasis(self):
+        singers = self.singers.assign(sort_key=1, Absences_total=4, Absences_actual=3, Partials=1)
+        soup = BeautifulSoup(format_absence_totals(singers), "html.parser")
+        name, projected, actual, late = soup.select("tbody td")
+        self.assert_singer_link(name)
+        self.assertIn("background-color: blue;", name["style"])
+        self.assertIn("font-weight: normal;", name["style"])
+        self.assertEqual(len(soup.select("thead br")), 2)
+        self.assertEqual(projected.b.get_text(), "4")
+        self.assertIn("background-color: #FDFD96;", projected.b["style"])
+        self.assertEqual([cell.get_text(strip=True) for cell in (actual, late)], ["3", "1"])
+
+    def test_email_mismatch_keeps_name_literal_without_a_link(self):
+        singers = self.singers.assign(cg="both", primary_email="other@example.com")
+        soup = BeautifulSoup(format_mismatch_table(singers, "Email", "primary_email"), "html.parser")
+        name = soup.select_one("tbody td")
+        self.assertIsNone(name.find(True))
+        self.assertEqual(name.get_text(strip=True), self.name)
+
+
+class ReportFooterTests(TestCase):
+    def test_data_source_links_follow_roster_board(self):
+        for board_id in (monday.ROSTER_BOARD_ID, "123456789"):
+            with self.subTest(board_id=board_id), patch.object(monday, "ROSTER_BOARD_ID", board_id):
+                soup = BeautifulSoup(_wrap_body("<p>Test report</p>"), "html.parser")
+                urls = [
+                    "https://cantori.choirgenius.com/accounts/manage",
+                    "https://cantori.choirgenius.com/report/attendance_grid_report",
+                    "https://cantori.choirgenius.com/report/attendance_grid_forecast_report",
+                    f"https://cantorinewyork.monday.com/boards/{board_id}",
+                    "https://cantorinewyork.monday.com/boards/3767283316/views/111015403",
+                ]
+                self.assertCountEqual(
+                    [(link["href"], link.get_text(strip=True)) for link in soup.select("li a")],
+                    [(url, url) for url in urls],
+                )
+
+
+class ConcertDayRehearsalTests(TestCase):
+    def setUp(self):
+        self.recipients = ("attendance@example.com", "director@example.com", "leaders@example.com")
+        self.enterContext(patch("attendance_report.ATTENDANCE_EMAILS", self.recipients))
+        self.enterContext(patch("projected_report.ATTENDANCE_EMAILS", self.recipients))
+
+        self.previous = date(2026, 10, 24)
+        self.concert = date(2026, 10, 31)  # Saturday, so the Thursday schedule doesn't apply
+        names = ["Alex", "Blair", "Casey", "Drew", "Ellis"]
+        self.roster = pandas.DataFrame(
+            {
+                "Name": names,
+                # Alex is partial for the concert, Casey for the rehearsal.
+                self.concert: ["Partial", "Yes", "Yes", "Yes", "No"],
+                "Voice Part": ["Soprano", "Soprano", "Alto", "Alto", "Alto"],
+                "sort_key": [1, 1, 2, 2, 2],
+                "color": ["red", "red", "blue", "blue", "blue"],
+                "Email": [f"{name}@example.com" for name in names],
+                "Chorus Emails": ["Yes", "Yes", "Yes", "Yes", "No"],
+            }
+        )
+        self.projected = pandas.DataFrame(
+            {
+                "Name": names,
+                self.previous: [1, 0, 1, 1, 1],
+                self.concert: pandas.array([1, 0, 0.5, None, 1], dtype="Float64"),
+            }
+        )
+        # Alex confirmed but missed rehearsal. Drew attended without marking plans.
+        self.actual = pandas.DataFrame(
+            {"Name": names, self.previous: [1, 0, 1, 1, 1], self.concert: [0, 0, 0.5, 1, 1]}
+        )
+        self.actual.attrs[EVENT_WEIGHTS] = {self.previous: RETREAT_WEIGHT}
+
+    def test_projected_rehearsal_on_concert_day(self):
+        args = (self.projected, self.roster, self.concert, self.concert)
+        email, due = generate_projected_attendance_report(*args)
+        self.assertTrue(due)
+        self.assertEqual(generate_projected_attendance_report(*args), (email, due))
+        self.assertEqual((email.to, email.cc), (self.recipients, ()))
+        soup = BeautifulSoup(email.body, "html.parser")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in soup.select("tbody tr, tfoot tr")],
+            ["Soprano 1 1 0", "Alto 1 0 1", "2 1 1"],
+        )
+        self.assertEqual(
+            {h.get_text(): h.find_next("p").get_text(strip=True) for h in soup.find_all("h2")},
+            {
+                "Singers who are marked absent:": "Blair",
+                "Singers who are marked partial:": "Casey",
+                "Singers who haven't marked their plans in ChoirGenius:": "Drew",
+            },
+        )
+        self.assertNotIn("Ellis", email.body)
+
+    def test_missing_forecast_row_is_not_an_unmarked_plan(self):
+        self.roster.loc[len(self.roster)] = {
+            "Name": "Missing Tenor",
+            self.concert: "Yes",
+            "Voice Part": "Tenor",
+            "sort_key": 3,
+            "color": "green",
+            "Email": "tenor@example.com",
+            "Chorus Emails": "Yes",
+        }
+        rehearsal = self.concert - timedelta(days=2)
+        self.projected[rehearsal] = pandas.array([None, 0.5, 0, 1, None], dtype="Float64")
+
+        for today in (rehearsal - timedelta(days=1), rehearsal):
+            with self.subTest(today=today):
+                args = (self.projected, self.roster, today, self.concert)
+                email, due = generate_projected_attendance_report(*args)
+                self.assertEqual(generate_projected_attendance_report(*args), (email, due))
+                self.assertEqual(due, today == rehearsal)
+                self.assertEqual(email.subject, f"Projected attendance for {rehearsal}")
+                self.assertEqual((email.to, email.cc), (self.recipients, ()))
+                soup = BeautifulSoup(email.body, "html.parser")
+                self.assertEqual(
+                    [row.get_text(" ", strip=True) for row in soup.select("tbody tr, tfoot tr")],
+                    ["Soprano 1 0 1", "Alto 1 1 0", "Tenor 0 0 0", "2 1 1"],
+                )
+                self.assertEqual(
+                    {h.get_text(): h.find_next("p").get_text(strip=True) for h in soup.find_all("h2")},
+                    {
+                        "Singers who are marked absent:": "Casey",
+                        "Singers who are marked partial:": "Blair",
+                        "Singers who haven't marked their plans in ChoirGenius:": "Alex",
+                    },
+                )
+
+    def test_actual_rehearsal_on_concert_day(self):
+        args = (self.actual, self.projected, self.roster, self.concert, self.previous, self.concert)
+        email, due = generate_attendance_report(*args)
+        self.assertTrue(due)
+        self.assertEqual(generate_attendance_report(*args), (email, due))
+        self.assertEqual((email.to, email.cc), (self.recipients, ()))
+        soup = BeautifulSoup(email.body, "html.parser")
+        weekly = soup.find("h1", string=f"This Week ({self.concert})").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in weekly.select("tbody tr, tfoot tr")],
+            ["Soprano 0 2 0", "Alto 2 0 1", "2 2 1"],
+        )
+        details = soup.find("h2", string="Absence details:").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in details.select("tbody tr")],
+            ["Alex AWOL?", "Blair Marked 3rd"],
+        )
+        late = soup.find("h2", string="Singers who were late:")
+        self.assertEqual(late.find_next("p").get_text(strip=True), "Casey")
+        cycle = soup.find("h1", string=f"This Cycle ({self.previous} to {self.concert})").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in cycle.select("tbody tr, tfoot tr")],
+            ["Soprano 2 1", "Alto 2 0", "4 1"],
+        )
+
+    def test_concert_day_rehearsal_still_upcoming(self):
+        today = date(2026, 10, 30)
+        forecast_args = (self.projected, self.roster, today, self.concert)
+        forecast, forecast_due = generate_projected_attendance_report(*forecast_args)
+        self.assertFalse(forecast_due)
+        self.assertEqual(generate_projected_attendance_report(*forecast_args), (forecast, forecast_due))
+        self.assertEqual((forecast.to, forecast.cc), (self.recipients, ()))
+        self.assertEqual(forecast.subject, f"Projected attendance for {self.concert}")
+
+        actual = self.actual.drop(columns=[self.concert])
+        args = (actual, self.projected, self.roster, today, self.previous, self.concert)
+        email, due = generate_attendance_report(*args)
+        self.assertFalse(due)
+        self.assertEqual(generate_attendance_report(*args), (email, due))
+        self.assertEqual((email.to, email.cc), (self.recipients, ()))
+        self.assertEqual(email.subject, f"Attendance Report for {self.previous}")
+        soup = BeautifulSoup(email.body, "html.parser")
+        risk = soup.find("h2", string="At risk (3+ projected absences):").find_next("table")
+        self.assertEqual(
+            [row.get_text(" ", strip=True) for row in risk.select("tbody tr")], ["Blair 3 2 0"]
+        )
+
+
+class AbsenceChecklistTests(TestCase):
+    def _report(self, records):
+        """Each singer has six completed rehearsals followed by one future rehearsal."""
+        cycle_to = date(2026, 10, 31)
+        past = [date(2026, 9, 3) + timedelta(weeks=i) for i in range(6)]
+        future = date(2026, 10, 15)
+        projected = pandas.DataFrame(records, columns=["Name", *past, future])
+        actual = projected.drop(columns=[future])
+        roster = pandas.DataFrame(
+            {
+                "Name": actual["Name"],
+                cycle_to: "Yes",
+                "Voice Part": "Soprano",
+                "sort_key": 1,
+                "color": "red",
+                "Email": [f"{name}@example.com" for name in actual["Name"]],
+                "Chorus Emails": "Yes",
+            }
+        )
+
+        recipients = ("attendance@example.com",)
+        args = (actual, projected, roster, past[-1], past[0], cycle_to)
+        with patch("attendance_report.ATTENDANCE_EMAILS", recipients):
+            email, due = generate_attendance_report(*args)
+            self.assertTrue(due)
+            self.assertEqual((email.to, email.cc), (recipients, ()))
+            self.assertEqual(generate_attendance_report(*args), (email, due))
+
+        soup = BeautifulSoup(email.body, "html.parser")
+        details = soup.find("h2", string="Absence details:").find_next("table")
+        rows = [row.get_text(" ", strip=True) for row in details.select("tbody tr")]
+        checklist = [li.get_text(" ", strip=True) for li in details.find_next("ul").find_all("li")]
+        actions = [item for item in checklist if " absence :" in item]
+        return soup, rows, actions
+
+    def test_fifth_and_sixth_absences_share_one_checklist_action(self):
+        fifth = ("Fifth", 1, 0, 0, 0, 0, 0, 1)
+        sixth = ("Sixth", 0, 0, 0, 0, 0, 0, 1)
+        for records, expected in (
+            ([fifth, sixth], ["Fifth Marked 5th", "Sixth Marked 6th"]),
+            ([fifth], ["Fifth Marked 5th"]),
+            ([sixth], ["Sixth Marked 6th"]),
+        ):
+            with self.subTest(details=expected):
+                _, rows, actions = self._report(records)
+                self.assertEqual(rows, expected)
+                self.assertEqual(
+                    actions, ["5th+ absence : Janara removes them from this cycle (no exceptions)."]
+                )
+
+    def test_projected_fifth_absence_keeps_fourth_absence_action(self):
+        soup, rows, actions = self._report([("Projected", 1, 1, 0, 0, 0, 0, 0)])
+        risk = soup.find("h2", string="At risk (3+ projected absences):").find_next("table")
+        self.assertEqual(risk.select_one("tbody tr").get_text(" ", strip=True), "Projected 5 4 0")
+        self.assertEqual(rows, ["Projected Marked 4th"])
+        self.assertEqual(
+            actions, ["4th absence : Mark checks their preparedness; they may be asked to withdraw."]
+        )
 
 
 class PartialAttendanceTests(TestCase):
@@ -340,3 +600,135 @@ class PartialAttendanceTests(TestCase):
         self.assertEqual(projected.loc[0, "Concerts_Marked_Singing"], 1)
         self.assertTrue(worth_sending)
         self.assertIn("Partial Singer", email.body)
+
+
+class ConcertConsistencyTests(TestCase):
+    def setUp(self):
+        self.recipients = ("attendance@example.com", "director@example.com")
+        self.enterContext(patch("consistency_report.CONSISTENCY_EMAILS", self.recipients))
+
+        cycle_to = date(2026, 10, 31)
+        names = ["Alex", "Blair", "Casey", "Drew"]
+        emails = [f"{name}@example.com" for name in names]
+        roster = pandas.DataFrame(
+            {
+                "Name": names,
+                cycle_to: ["Yes", "Partial", "Maybe", "No"],
+                "Voice Part": "Soprano",
+                "sort_key": 1,
+                "color": "red",
+                "Email": emails,
+            }
+        )
+        candidates = pandas.DataFrame(
+            {"Name": names, "EMAIL": emails, "Group": "2026-27", "RESULT": "Accepted"}
+        )
+        self.active = pandas.DataFrame(
+            {"whole_name": names, "primary_email": emails, "voice_part": "Soprano"}
+        )
+        self.projected = pandas.DataFrame({"Name": names})
+        self.args = (roster, candidates, self.active, self.projected, "2026-27", cycle_to, datetime(2026, 9, 24))
+
+    def assert_no_concert_issues(self, soup):
+        section = soup.find("h1", string="Concert Attendance Issues").parent
+        self.assertEqual([p.get_text(strip=True) for p in section.select("h2 + p")], ["None"] * 4)
+
+    def test_no_concert_dates_on_repeated_reports(self):
+        for invocation in range(2):
+            with self.subTest(invocation=invocation):
+                email, worth_sending = generate_consistency_report(*self.args)
+
+                self.assertFalse(worth_sending)
+                self.assert_no_concert_issues(BeautifulSoup(email.body, "html.parser"))
+
+    def test_partial_roster_warning_requires_all_present_or_all_absent(self):
+        for first, second, expect_warning in (
+            (1, None, False),
+            (0.5, None, False),
+            (0, None, False),
+            (None, None, False),
+            (1, 0, False),
+            (1, 1, True),
+            (1, 0.5, True),
+            (0, 0, True),
+        ):
+            self.projected[date(2026, 10, 30)] = pandas.array([1, first, None, 0], dtype="Float64")
+            self.projected[date(2026, 10, 31)] = pandas.array([1, second, None, 0], dtype="Float64")
+            for invocation in range(2):
+                with self.subTest(marks=(first, second), invocation=invocation):
+                    email, worth_sending = generate_consistency_report(*self.args)
+
+                    soup = BeautifulSoup(email.body, "html.parser")
+                    heading = soup.find(
+                        "h2", string="Roster status is 'Partial', but marked something else for October concerts"
+                    )
+                    self.assertEqual(
+                        heading.find_next_sibling("p").get_text(strip=True),
+                        "Blair" if expect_warning else "None",
+                    )
+                    self.assertEqual(worth_sending, expect_warning)
+                    self.assertEqual(email.to, self.recipients)
+                    self.assertEqual(email.cc, ())
+
+    def test_voice_mismatch_without_concert_dates(self):
+        self.active.loc[0, "voice_part"] = "Alto"
+
+        email, worth_sending = generate_consistency_report(*self.args)
+
+        self.assertTrue(worth_sending)
+        self.assertEqual(email.to, self.recipients)
+        self.assertEqual(email.cc, ())
+        soup = BeautifulSoup(email.body, "html.parser")
+        self.assert_no_concert_issues(soup)
+        table = soup.find("h2", string="Voice part mismatch").find_next("table")
+        self.assertEqual(table.find("tbody").get_text(" ", strip=True), "Alex Soprano Alto")
+
+    def test_same_name_keeps_distinct_mismatch_values_and_contact_links(self):
+        roster, candidates, active, *rest = self.args
+        roster = pandas.concat([roster, roster.iloc[:1].assign(Email="other@example.com")])
+        candidates = pandas.concat([candidates, candidates.iloc[:1].assign(Group="2025-26")])
+        active.loc[0, "voice_part"] = "Alto"
+        active = pandas.concat([active, active.iloc[:1].assign(voice_part="Tenor")])
+
+        email, worth_sending = generate_consistency_report(roster, candidates, active, *rest)
+
+        self.assertTrue(worth_sending)
+        self.assertEqual(email.to, self.recipients)
+        self.assertEqual(email.cc, ())
+        soup = BeautifulSoup(email.body, "html.parser")
+        addresses = soup.find("h2", string="Email address mismatch").find_next("tbody")
+        self.assertEqual(addresses.get_text(" ", strip=True), "Alex other@example.com Alex@example.com")
+        voices = soup.find("h2", string="Voice part mismatch").find_next("tbody")
+        self.assertCountEqual(
+            [(row.a["href"], row.get_text(" ", strip=True)) for row in voices.find_all("tr")],
+            [
+                (f"mailto:{address}", f"Alex Soprano {part}")
+                for address in ("Alex@example.com", "other@example.com")
+                for part in ("Alto", "Tenor")
+            ],
+        )
+
+    def test_only_current_acceptance_flags_an_auditionee_missing_from_roster(self):
+        roster, _, *rest = self.args
+        for result in ("Declined", "Accepted"):
+            candidates = pandas.DataFrame(
+                {
+                    "Name": "New Singer",
+                    "EMAIL": "new@example.com",
+                    "Group": ["2025-26", "2026-27"],
+                    "RESULT": ["Accepted", result],
+                }
+            )
+            for order in (candidates, candidates.iloc[::-1]):
+                with self.subTest(result=result, first_season=order.iloc[0].Group):
+                    email, worth_sending = generate_consistency_report(roster, order, *rest)
+
+                    self.assertEqual(worth_sending, result == "Accepted")
+                    self.assertEqual(email.to, self.recipients)
+                    self.assertEqual(email.cc, ())
+                    soup = BeautifulSoup(email.body, "html.parser")
+                    heading = soup.find("h2", string="Audition status 'Accepted', but not in Roster")
+                    self.assertEqual(
+                        heading.find_next_sibling("p").get_text(strip=True),
+                        "New Singer" if result == "Accepted" else "None",
+                    )

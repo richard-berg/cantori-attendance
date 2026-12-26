@@ -137,4 +137,10 @@ async def _query_monday(api_key: str, board_id: str, graphql_query: str) -> Any:
     outer_json = {"query": graphql_query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
-    return json.loads(response.text)
+    if not response.is_success:
+        raise RuntimeError(f"Monday.com query failed (HTTP {response.status_code})")
+
+    payload = json.loads(response.text)
+    if payload.get("errors"):
+        raise RuntimeError("Monday.com query returned GraphQL errors")
+    return payload

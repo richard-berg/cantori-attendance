@@ -5,6 +5,7 @@ These are the tests to trust when upgrading Python or any dependency.
 
 import datetime as real
 import json
+import logging
 import os
 import sys
 from unittest import skipIf
@@ -17,6 +18,7 @@ from azure.functions.timer import TimerRequest
 from bs4 import BeautifulSoup
 
 import function_app
+import monday
 from fake_cloud import Call, FakeCloudTestCase
 from graph_email import REDIRECT_SETTING
 
@@ -323,6 +325,112 @@ class FunctionRegistrationTests(EndToEndTestCase):
         self.assertEqual(self.calls, [])
 
 
+class MondayResponseTests(EndToEndTestCase):
+    now = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
+    staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.staff))
+        self._patch(patch("looking_ahead_report.WELCOME_CC", self.staff))
+
+    async def _assert_board_failure(self, board_id: str, status: int, marker: str, name: str) -> None:
+        failure_served = False
+
+        def reply(call: Call):
+            nonlocal failure_served
+            payload = self._monday(call)
+            if call.json["variables"]["boardId"] != board_id:
+                return payload
+            payload["data"]["boards"][0]["name"] = marker
+            if status == 200:
+                payload["errors"] = [{"message": marker}]
+            else:
+                payload["message"] = marker
+            response = web.json_response(payload, status=status)
+            failure_served = True
+            return response
+
+        self.route("POST", "api.monday.com/v2", reply)
+        req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+        with self.assertLogs(level="DEBUG") as logs:
+            # Allow the application to reject the response without logging anything.
+            logging.debug("Testing %s with a failed Monday query", name)
+            with self.assertRaises(Exception) as failure:
+                await self.run_function(f"post_{name}", req=req)
+        self.assertTrue(failure_served, "The function failed before reaching the injected board response")
+        self.assertNotIn(marker, str(failure.exception))
+        self.assertFalse(any(marker in line for line in logs.output), "Monday payload logged")
+        self.assertEqual(len(self.calls_to(GRAPH)), 0)
+
+    async def test_failed_queries_block_reports_and_welcomes(self):
+        for board_id in (monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID):
+            for status, marker in ((200, "synthetic-graphql-detail-8b21"), (503, "synthetic-http-detail-32c0")):
+                for name in ("looking_ahead_report", "welcome_emails"):
+                    with self.subTest(board=board_id, status=status, function=name):
+                        await self._assert_board_failure(board_id, status, marker, name)
+
+    async def test_complete_boards_with_empty_errors(self):
+        def complete(call: Call):
+            return {**self._monday(call), "errors": []}
+
+        self.route("POST", "api.monday.com/v2", complete)
+        await self.run_function("trigger_looking_ahead")
+
+        self.assertEqual(len(self.sent), 4)
+        staff = list(self.staff)
+        self.assert_message(self.sent[0], "Looking ahead to December (as of 2026-10-17)", staff, [])
+        welcomes = [
+            ("Welcome back to Cantori, May!", "may@example.com"),
+            ("Welcome back to Cantori, Rita!", "rita@example.com"),
+            ("Welcome to Cantori, Join!", "join@example.com"),
+        ]
+        for message, (subject, to) in zip(self.sent[1:], welcomes, strict=True):
+            self.assert_message(message, subject, [to], staff)
+
+
+class LookingAheadScheduleTests(EndToEndTestCase):
+    staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.staff))
+        self._patch(patch("looking_ahead_report.WELCOME_CC", self.staff))
+        self._patch(patch.object(function_app, "ERROR_EMAILS", ("maintainer@example.com",)))
+
+    async def test_midpoint_sends_only_the_staff_report(self):
+        first_rehearsal = real.date(2026, 9, 26)  # Fall retreat in PROJECTED
+        concert = real.date(2026, 10, 31)
+        midpoint = first_rehearsal + (concert - first_rehearsal) // 2
+        self.set_time(real.datetime.combine(midpoint, real.time(13, tzinfo=real.timezone.utc)))
+
+        await self.run_function("trigger_looking_ahead")
+
+        self.assert_sent("Looking ahead to December (as of 2026-10-13)", list(self.staff), [])
+        self.assertEqual(len(self.calls_to(GRAPH)), 1)
+
+    async def test_final_cycle_suppresses_timers_and_forced_posts(self):
+        # Two weeks before March 14, both the report and welcomes would normally be due.
+        self.set_time(real.datetime(2027, 2, 28, 13, tzinfo=real.timezone.utc))
+        board = _roster_board()
+        for item in board["items_page"]["items"]:
+            item["column_values"].extend(_columns(**{"Jul 1, 2027": "Yes"}))
+        self._patch(patch(f"{__name__}._roster_board", return_value=board))
+
+        for _ in range(2):
+            await self.run_function("trigger_looking_ahead")
+        self.assertEqual(len(self.calls_to(GRAPH)), 0)
+
+        for name in ("looking_ahead_report", "welcome_emails"):
+            with self.subTest(name=name):
+                graph_calls_before = len(self.calls_to(GRAPH))
+                req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+                response = await self.run_function(f"post_{name}", req=req)
+                self.assertIsNotNone(response)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(self.calls_to(GRAPH)), graph_calls_before)
+
+
 class ReportTests(EndToEndTestCase):
     maxDiff = None
 
@@ -460,6 +568,73 @@ class ReportTests(EndToEndTestCase):
                     self.assertIn(f"On the {concert:%B} roster*, but not 'Active' in CG", report)
                     self.assertEqual(report["Audition status 'Accepted', but not in Roster"], [candidate])
 
+    async def test_repeated_auditions_report_one_voice_mismatch(self):
+        recipients = ("attendance@example.com", "maintainer@example.com")
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
+        auditions = [("Ben Bass", "2025-26", "Accepted"), ("Ben Bass", "2026-27", "Accepted")]
+        self._patch(
+            patch.multiple(
+                __name__,
+                ROSTER=[("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes")],
+                ACTIVE=[("Ben Bass", "ben@example.com", "Tenor 1")],
+                CONCERTS="Forecast\r,Concert,Concert\r,10-30-2026,10-31-2026\rBen Bass,1,1\r",
+            )
+        )
+
+        for order in (auditions, auditions[::-1]):
+            with patch(f"{__name__}.AUDITIONS", order):
+                for invocation in range(2):
+                    with self.subTest(first_season=order[0][1], invocation=invocation):
+                        self.sent.clear()
+                        await self.run_function("trigger_consistency_report")
+                        report = self.assert_sent(
+                            "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-08 22:00:00 EDT)",
+                            list(recipients),
+                            [],
+                        )
+                        self.assertEqual(
+                            {heading: rows for heading, rows in report.items() if rows},
+                            {"Voice part mismatch": ["Monday ChoirGenius", "Ben Bass Bass 2 Tenor 1"]},
+                        )
+
+    async def test_clean_consistency_report_only_sends_on_post(self):
+        recipients = ("attendance@example.com", "maintainer@example.com")
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
+        roster = [
+            ("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes"),
+            ("Tess Tenor", "Tenor 1", "Partial", "Yes", "Yes", "Yes"),
+        ]
+        self._patch(
+            patch.multiple(
+                __name__,
+                ROSTER=roster,
+                AUDITIONS=[(name, "2026-27", "Accepted") for name, *_ in roster],
+                ACTIVE=[(name, _email(name), part) for name, part, *_ in roster],
+                CONCERTS=(
+                    "Forecast\r,Concert,Concert\r,10-30-2026,10-31-2026\r"
+                    "Ben Bass,1,1\r"
+                    "Tess Tenor,1,0\r"
+                ),
+            )
+        )
+
+        for _ in range(2):
+            await self.run_function("trigger_consistency_report")
+            self.assertEqual(self.sent, [])
+
+        req = func.HttpRequest("POST", "https://localhost/api/consistency_report", body=b"")
+        response = await self.run_function("post_consistency_report", req=req)
+        self.assertIsNotNone(response)
+        self.assertEqual(response.status_code, 200)
+        report = self.assert_sent(
+            "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-08 22:00:00 EDT)",
+            list(recipients),
+            [],
+        )
+        self.assertIn("Email address mismatch", report)
+        self.assertIn("Voice part mismatch", report)
+        self.assertFalse(any(report.values()), report)
+
     async def test_member_nags(self):
         await self.run_function("trigger_member_nags")
         self.assertEqual(len(self.sent), 2)
@@ -470,6 +645,30 @@ class ReportTests(EndToEndTestCase):
             self.assert_message(message, subject, [f"{first.lower()}@example.com"], [ATTENDANCE, SENDER])
             bullets = BeautifulSoup(message["body"]["content"], "html.parser").select_one("ul").select("li")
             self.assertEqual([b.get_text() for b in bullets], unmarked)
+
+    async def test_member_nags_skip_fully_marked_singers(self):
+        projected = (
+            "Forecast\r,Rehearsal,Rehearsal,Rehearsal\r,10-08-2026,10-15-2026,10-22-2026\r"
+            "Ben Bass,1,1,1\r"
+            "Tess Tenor,0.5,0,1\r"
+            "Zoë Alto,0,0,0\r"
+            "Sam Soprano,1,0.5,0\r"
+            "Join Er,1,1,1\r"
+            # Only the October Maybe and No singers have unmarked rehearsals.
+            "May Be,1,,1\r"
+            "Rita Returner,1,1,\r"
+        )
+        self._patch(patch(f"{__name__}.PROJECTED", projected))
+
+        for _ in range(2):
+            await self.run_function("trigger_member_nags")
+            self.assertEqual(self.sent, [])
+
+        req = func.HttpRequest("POST", "https://localhost/api/member_nags", body=b"")
+        response = await self.run_function("post_member_nags", req=req)
+        self.assertIsNotNone(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sent, [])
 
     async def test_looking_ahead_and_welcome_emails(self):
         self.set_time(real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc))
@@ -562,3 +761,84 @@ class ReportTests(EndToEndTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Current UTC time: 2026-10-09 02:00:00+00:00", response.get_body().decode())
         self.assertIn("Current NYC time: 2026-10-08 22:00:00-04:00", response.get_body().decode())
+
+
+class TimerRedirectTests(EndToEndTestCase):
+    redirect = "operator@example.com"
+    whitespace = " \t "
+    maintainer = "maintainer@example.com"
+    attendance_to = ("attendance@example.com", maintainer, "sectionleaders@example.com")
+    looking_ahead_to = ("attendance@example.com", maintainer, "coordinator@example.com")
+    final_send = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
+    after_season = real.datetime(2027, 5, 1, 2, 0, tzinfo=real.timezone.utc)
+    welcomes = (
+        ("Welcome back to Cantori, May!", "may@example.com"),
+        ("Welcome back to Cantori, Rita!", "rita@example.com"),
+        ("Welcome to Cantori, Join!", "join@example.com"),
+    )
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        # Use synthetic staff addresses in both the Graph payloads and redirect annotations.
+        self._patch(patch("attendance_report.ATTENDANCE_EMAILS", self.attendance_to))
+        self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.looking_ahead_to))
+        self._patch(patch("looking_ahead_report.WELCOME_CC", self.looking_ahead_to))
+        self._patch(patch.object(function_app, "ERROR_EMAILS", (self.maintainer,)))
+
+    async def test_redirect_due_attendance_timer(self):
+        self.redirect_emails_to(self.redirect)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent(f"[To: {', '.join(self.attendance_to)}] Attendance Report for 2026-10-08", [self.redirect])
+
+    async def test_whitespace_redirect_due_attendance_timer(self):
+        self.redirect_emails_to(self.whitespace)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent("Attendance Report for 2026-10-08", list(self.attendance_to))
+
+    async def test_redirect_final_looking_ahead_timer(self):
+        self.redirect_emails_to(self.redirect)
+        self.set_time(self.final_send)
+        await self.run_function("trigger_looking_ahead")
+
+        staff = ", ".join(self.looking_ahead_to)
+        self.assertEqual(len(self.sent), 4)
+        self.assert_message(
+            self.sent[0], f"[To: {staff}] Looking ahead to December (as of 2026-10-17)", [self.redirect], []
+        )
+        for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
+            self.assert_message(message, f"[To: {to}; Cc: {staff}] {subject}", [self.redirect], [])
+
+    async def test_whitespace_redirect_final_looking_ahead_timer(self):
+        self.redirect_emails_to(self.whitespace)
+        self.set_time(self.final_send)
+        await self.run_function("trigger_looking_ahead")
+
+        staff = list(self.looking_ahead_to)
+        self.assertEqual(len(self.sent), 4)
+        self.assert_message(self.sent[0], "Looking ahead to December (as of 2026-10-17)", staff, [])
+        for message, (subject, to) in zip(self.sent[1:], self.welcomes, strict=True):
+            self.assert_message(message, subject, [to], staff)
+
+    async def test_forced_looking_ahead_report_after_welcome_date(self):
+        self.set_time(self.final_send + real.timedelta(days=1))
+        await self.run_function("trigger_looking_ahead")
+        self.assertEqual(self.sent, [])
+
+        req = func.HttpRequest("POST", "https://localhost/api/looking_ahead_report", body=b"")
+        await self.run_function("post_looking_ahead_report", req=req)
+        self.assert_sent("Looking ahead to December (as of 2026-10-18)", list(self.looking_ahead_to), [])
+        content = self.sent[0]["body"]["content"]
+        self.assertEqual(content.count("The scheduled date for welcome notes was 2026-10-17."), 2)
+        self.assertNotIn("emailed a welcome note", content)
+
+    async def test_redirect_out_of_season_error(self):
+        self.redirect_emails_to(self.redirect)
+        self.set_time(self.after_season)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent(f"[To: {self.maintainer}] Error generating report", [self.redirect])
+
+    async def test_whitespace_redirect_out_of_season_error(self):
+        self.redirect_emails_to(self.whitespace)
+        self.set_time(self.after_season)
+        await self.run_function("trigger_attendance_report")
+        self.assert_sent("Error generating report", [self.maintainer])
