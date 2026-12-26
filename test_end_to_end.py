@@ -11,6 +11,7 @@ from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
 import azure.functions as func
+import httpx
 from aiohttp import web
 from azure.functions.http import HttpResponseConverter
 from azure.functions.timer import TimerRequest
@@ -509,3 +510,121 @@ class ReportTests(EndToEndTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Current UTC time: 2026-10-09 02:00:00+00:00", response.get_body().decode())
         self.assertIn("Current NYC time: 2026-10-08 22:00:00-04:00", response.get_body().decode())
+
+
+class AttendanceEvidenceTests(EndToEndTestCase):
+    async def test_missing_actual_row_preserves_other_singers_and_suppresses_follow_up(self):
+        with patch(__name__ + ".ACTUAL", ACTUAL.replace("Sam Soprano,1,0,\r", "")):
+            await self.run_function("trigger_attendance_report")
+        report = self.assert_sent("Attendance Report for 2026-10-08", [ATTENDANCE, SENDER, SECTION_LEADERS])
+        self.assertEqual(report["Absence details:"], ["Zoë Alto Marked 3rd"])
+        self.assertEqual(report["This Week (2026-10-08)"][-1], "2 1 1")
+        self.assertEqual(report["At risk (3+ projected absences):"][-1], "Zoë Alto 4 3 0")
+        for warning in ("AWOL", "2nd absence"):
+            self.assertNotIn(warning, self.sent[0]["body"]["content"])
+
+    async def test_missing_forecast_only_reminds_matched_singers(self):
+        with patch(__name__ + ".PROJECTED", PROJECTED.replace("Sam Soprano,1,0,,,\r", "")):
+            await self.run_function("trigger_member_nags")
+            self.assert_sent(
+                "Tess, please mark your Cantori attendance", ["tess@example.com"], [ATTENDANCE, SENDER]
+            )
+            self.sent.clear()
+            self.redirect_emails_to("operator@example.com")
+            req = func.HttpRequest("POST", "https://localhost/api", body=b"")
+            await self.run_function("post_member_nags", req=req)
+            self.assert_sent(
+                f"[To: tess@example.com; Cc: {ATTENDANCE}, {SENDER}] Tess, please mark your Cantori attendance",
+                ["operator@example.com"],
+            )
+
+    async def test_malformed_address_sends_nothing_even_with_redirection(self):
+        forecast = "Forecast\r,Rehearsal\r,10-15-2026\rBen Bass,\r"
+        with (
+            patch(__name__ + ".PROJECTED", forecast),
+            patch(__name__ + ".ROSTER", ROSTER[:1]),
+            patch(__name__ + "._email", return_value="test@example..com"),
+        ):
+            for redirect in ("", "operator@example.com"):
+                with self.subTest(redirect=redirect):
+                    self.sent.clear()
+                    self.redirect_emails_to(redirect)
+                    await self.run_function("trigger_member_nags")
+                    self.assertEqual(len(self.sent), 0)
+
+    async def test_reminders_only_list_rehearsals_from_local_today_through_cycle_end(self):
+        forecast = (
+            "Forecast\r,Rehearsal,Rehearsal,Rehearsal,Rehearsal\r"
+            ",10-07-2026,10-08-2026,10-31-2026,11-01-2026\rBen Bass,,,,\r"
+        )
+        with patch(__name__ + ".PROJECTED", forecast):
+            await self.run_function("trigger_member_nags")
+        self.assert_sent("Ben, please mark your Cantori attendance", ["ben@example.com"], [ATTENDANCE, SENDER])
+        bullets = BeautifulSoup(self.sent[0]["body"]["content"], "html.parser").select_one("ul").select("li")
+        self.assertEqual([li.get_text() for li in bullets], ["2026-10-08", "2026-10-31"])
+
+    async def test_concert_only_forecast_cannot_generate_rehearsal_reminders(self):
+        with patch(__name__ + ".PROJECTED", "Forecast\r,Concert\r,10-31-2026\rBen Bass,\r"):
+            await self.run_function("trigger_member_nags")
+        self.assertEqual(len(self.sent), 0)
+
+    async def test_mixed_forecast_reminds_only_for_rehearsals_and_retreats(self):
+        forecast = (
+            'Forecast\r,Thursday Rehearsal,"Fall Retreat, Day 1",Fall Concert\r'
+            ",10-15-2026,10-17-2026,10-30-2026\rBen Bass,,,\r"
+        )
+        with patch(__name__ + ".PROJECTED", forecast):
+            await self.run_function("trigger_member_nags")
+        self.assert_sent("Ben, please mark your Cantori attendance", ["ben@example.com"], [ATTENDANCE, SENDER])
+        bullets = BeautifulSoup(self.sent[0]["body"]["content"], "html.parser").select_one("ul").select("li")
+        self.assertEqual([li.get_text() for li in bullets], ["2026-10-15", "2026-10-17"])
+
+    async def test_no_concert_warnings_when_all_concert_dates_are_outside_the_cycle(self):
+        for day, mark in (("06-30-2026", "1"), ("06-30-2026", "0"), ("11-01-2026", "1")):
+            forecast = f"Forecast\r,Concert\r,{day}\rBen Bass,{mark}\r"
+            with self.subTest(day=day, mark=mark), patch(__name__ + ".CONCERTS", forecast):
+                self.sent.clear()
+                await self.run_function("trigger_consistency_report")
+                report = self.assert_sent(
+                    "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-08 22:00:00 EDT)",
+                    [ATTENDANCE, SENDER],
+                )
+                self.assertEqual(report["ChoirGenius 'Active', but not in Roster"], ["Mystery Guest"])
+                self.assertEqual(
+                    report["Marked themself 'Absent' for all October concerts, but appear on the roster*"], []
+                )
+                self.assertEqual(
+                    report["Marked themself 'Present' for all October concerts, but roster status is not 'Yes'"], []
+                )
+
+    async def test_no_mail_for_empty_or_truncated_exports(self):
+        header = "Attendance\r,Rehearsal\r,10-08-2026\r"
+        for source, trigger in (("ACTUAL", "trigger_attendance_report"), ("PROJECTED", "trigger_member_nags")):
+            with self.subTest(source=source), patch(__name__ + "." + source, header):
+                await self.run_function(trigger)
+                self.assertEqual(len(self.sent), 0)
+            with self.subTest(source=source), patch(__name__ + "." + source, header + "Sam Soprano\r"):
+                with self.assertRaises(ValueError):
+                    await self.run_function(trigger)
+                self.assertEqual(len(self.sent), 0)
+
+    async def test_tiny_nonzero_mark_cannot_trigger_second_absence(self):
+        for mark in ("1e-400", "-1e-400"):
+            actual = ACTUAL.replace("Sam Soprano,1,0,\r", f"Sam Soprano,1,0,{mark}\r")
+            with self.subTest(mark=mark), patch(__name__ + ".ACTUAL", actual):
+                with self.assertRaises(ValueError):
+                    await self.run_function("trigger_attendance_report")
+                self.assertEqual(len(self.sent), 0)
+
+    async def test_failed_or_partial_export_cannot_send_reminders(self):
+        for status, error in ((206, ValueError), (503, httpx.HTTPStatusError)):
+            with self.subTest(status=status):
+                def failed_export(call: Call, code=status):
+                    response = self._report_export(call)
+                    response.set_status(code)
+                    return response
+
+                self.route("POST", f"{CHOIRGENIUS}/report/attendance_grid_forecast_report", failed_export)
+                with self.assertRaises(error):
+                    await self.run_function("trigger_member_nags")
+                self.assertEqual(len(self.sent), 0)

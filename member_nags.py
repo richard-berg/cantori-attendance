@@ -1,8 +1,31 @@
+import re
 from datetime import date
 from typing import Iterable, List
 import pandas
 
-from report_utils import SINGING_STATES, Email, _fill_and_sort, _wrap_body
+from choirgenius import has_rows, rehearsal_dates, unique_names, valid_attendance_rows
+from report_utils import SINGING_STATES, Email, _wrap_body
+
+
+def _valid_recipient(address: object) -> bool:
+    """Accept one mailbox with a dot-atom local part and a well-formed domain."""
+    if not isinstance(address, str) or address.count("@") != 1 or not address.isprintable():
+        return False
+    local, domain = address.split("@")
+    if not all(re.fullmatch(r"[\w!#$%&'*+/=?^`{|}~-]+", atom) for atom in local.split(".")):
+        return False
+    try:
+        domain = domain.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    local_size = len(local.encode("utf-8"))
+    labels = domain.split(".")
+    return (
+        local_size <= 64
+        and local_size + 1 + len(domain) <= 254
+        and len(labels) >= 2
+        and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label) for label in labels)
+    )
 
 
 def generate_member_nags(
@@ -11,19 +34,22 @@ def generate_member_nags(
     cycle_to: date,
 ) -> Iterable[Email]:
 
-    join = roster.merge(projected_attendance, on="Name", how="outer", indicator="projected")
-    join = _fill_and_sort(join)
+    # Date columns on the roster describe concert participation, not rehearsal plans.
+    date_cols = rehearsal_dates(projected_attendance, cycle_to)
+    if not date_cols or not has_rows(roster, "Name", "Email", "sort_key", cycle_to):
+        return
 
-    singing_this_cycle = join[cycle_to].isin(SINGING_STATES)
-
-    date_cols: List[date] = [c for c in join.columns if isinstance(c, date)]
+    singing = roster[cycle_to].isin(SINGING_STATES) & unique_names(roster)
+    singers = roster.loc[singing & roster["Email"].map(_valid_recipient), ["Name", "Email", "sort_key"]]
+    valid = valid_attendance_rows(projected_attendance, date_cols)
+    unmarked = projected_attendance[date_cols].isna().any(axis=1)
+    plans = projected_attendance.loc[valid & unmarked, ["Name", *date_cols]]
+    join = singers.merge(plans, on="Name", how="inner").sort_values(["sort_key", "Name"])
 
     # Python doesn't have a day-of-month formatter w/o leading zero
     cycle_to_str = cycle_to.strftime("%B") + f" {cycle_to.day}"
 
-    has_unmarked_rehearsals = join[singing_this_cycle & join[date_cols].isna().any(axis=1)]
-
-    for _, row in has_unmarked_rehearsals.iterrows():
+    for _, row in join.iterrows():
         first_name = row["Name"].split()[0]
         subject = f"{first_name}, please mark your Cantori attendance"
         body = f"""

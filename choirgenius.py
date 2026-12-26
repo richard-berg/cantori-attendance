@@ -1,8 +1,10 @@
-from collections import defaultdict
-from csv import reader as csv_reader
+import re
+from csv import Error as CSVError, reader as csv_reader
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from io import StringIO
+from numbers import Real
 from types import TracebackType
 from typing import Optional, Type
 
@@ -24,6 +26,70 @@ DATE_FORMAT = r"%m-%d-%Y"
 # DataFrame.attrs key: {event date -> number of rehearsals the event counts as}
 EVENT_WEIGHTS = "event_weights"
 RETREAT_WEIGHT = 2
+REHEARSAL_DATES = "rehearsal_dates"
+ATTENDANCE_MARKS = (0, 0.5, 1)
+
+
+def has_rows(frame: pandas.DataFrame, *columns: str | date) -> bool:
+    return (
+        isinstance(frame, pandas.DataFrame)
+        and not frame.empty
+        and frame.columns.is_unique
+        and set(columns).issubset(frame.columns)
+    )
+
+
+def rehearsal_dates(frame: pandas.DataFrame, through: date, *, since: date = date.min) -> list[date]:
+    """Use only dates from the attendance grid, with valid rehearsal or retreat weights."""
+    if not has_rows(frame, "Name") or any(isinstance(c, datetime) for c in frame.columns):
+        return []
+    dates = [c for c in frame.columns if isinstance(c, date) and since <= c <= through]
+    if REHEARSAL_DATES in frame.attrs:
+        dates = [d for d in dates if d in frame.attrs[REHEARSAL_DATES]]
+    weights = frame.attrs.get(EVENT_WEIGHTS, {})
+    if not isinstance(weights, dict):
+        return []
+    for day in dates:
+        weight = weights.get(day, 1)
+        if not isinstance(weight, Real) or isinstance(weight, bool) or weight not in (1, RETREAT_WEIGHT):
+            return []
+    return dates
+
+
+def unique_names(frame: pandas.DataFrame) -> pandas.Series:
+    """Names are the only join key shared by the roster and attendance grids."""
+    names = frame["Name"]
+    return names.map(lambda name: isinstance(name, str) and bool(name.strip())) & ~names.duplicated(keep=False)
+
+
+def valid_attendance_rows(frame: pandas.DataFrame, dates: list[date]) -> pandas.Series:
+    def valid_mark(mark) -> bool:
+        if mark is None or mark is pandas.NA:
+            return True
+        # False and True compare equal to numeric attendance marks.
+        return (
+            isinstance(mark, Real)
+            and not isinstance(mark, bool)
+            and (pandas.isna(mark) or mark in ATTENDANCE_MARKS)
+        )
+
+    return unique_names(frame) & frame[dates].map(valid_mark).all(axis=1)
+
+
+def _check_report_response(response: httpx.Response) -> None:
+    response.raise_for_status()
+    if response.status_code == httpx.codes.PARTIAL_CONTENT:
+        raise ValueError("Incomplete ChoirGenius report")
+
+
+def _parse_mark(token: str) -> float | None:
+    if token == "":
+        return None
+    # Check the exact value before float conversion can round a bad mark to 0, 0.5 or 1.
+    mark = Decimal(token)
+    if "_" in token or not mark.is_finite() or mark not in ATTENDANCE_MARKS:
+        raise ValueError
+    return float(mark)
 
 
 class ChoirGenius:
@@ -79,8 +145,8 @@ class ChoirGenius:
         response = await self._fetch_csv_report(
             "attendance_grid_report", date_from, date_to, EventType.REHEARSAL
         )
-        df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        _check_report_response(response)
+        return _events_in_range(self._parse_csv_export(response.text), date_from, date_to)
 
     async def get_projected_attendance(
         self, date_from: date, date_to: date, event_type: EventType
@@ -88,14 +154,15 @@ class ChoirGenius:
         response = await self._fetch_csv_report(
             "attendance_grid_forecast_report", date_from, date_to, event_type
         )
-        df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        _check_report_response(response)
+        return _events_in_range(self._parse_csv_export(response.text), date_from, date_to)
 
     async def _fetch_csv_report(
         self, report: str, date_from: date, date_to: date, event_type: EventType
     ) -> httpx.Response:
         report_url = str(self.base_url / "report" / report)
         html_report = await self.client.get(report_url)
+        _check_report_response(html_report)
 
         soup = BeautifulSoup(html_report.text, features="html.parser")
         css_id = f'g4event-{report.replace("_", "-")}-filter'
@@ -117,27 +184,40 @@ class ChoirGenius:
         data.update(hidden_fields)
         return await self.client.post(report_url, data=data)
 
-    def _parse_csv_export(self, csv: str):
-        # first few rows from Drupal are crap -- formatted to look pretty in Excel, not
-        # for machine readability
-        _, titles_row, dates_and_data = csv.split("\r", 2)
-        valid_csv = "Name" + dates_and_data
-        dtype = defaultdict(lambda: "Float64", Name="str")
-        df = pandas.read_csv(StringIO(valid_csv), sep=",", lineterminator="\r", dtype=dtype)
-        df.columns = df.columns.map(
-            lambda col: datetime.strptime(col, DATE_FORMAT).date() if col[0].isdigit() else col
-        )
-        titles = next(csv_reader([titles_row]))[1:]
+    def _parse_csv_export(self, csv: str) -> pandas.DataFrame:
+        # Check field counts before pandas can pad a truncated record or
+        # interpret a malformed mark such as "N/A" as a genuine empty cell.
+        try:
+            rows = csv_reader(StringIO(csv, newline=""), strict=True)
+            _, titles, header, *records = (row for row in rows if row)
+            dates = [datetime.strptime(field, DATE_FORMAT).date() for field in header[1:]]
+            if header[0] or len(set(dates)) != len(dates) or len(titles) not in (1, len(header)):
+                raise ValueError
+            if any(len(row) != len(header) or not row[0].strip() for row in records):
+                raise ValueError
+            marks = [[_parse_mark(value) for value in row[1:]] for row in records]
+        except (CSVError, InvalidOperation, ValueError):
+            raise ValueError("Malformed ChoirGenius attendance export") from None
+
+        df = pandas.DataFrame(marks, columns=dates, dtype="Float64")
+        df.insert(0, "Name", pandas.Series([row[0] for row in records], dtype="str"))
         df.attrs[EVENT_WEIGHTS] = {
-            col: RETREAT_WEIGHT if "retreat" in title.lower() else 1
-            for col, title in zip(df.columns[1:], titles)
+            day: RETREAT_WEIGHT if "retreat" in title.lower() else 1
+            for day, title in zip(dates, titles[1:])
+        }
+        # A forecast can include concerts even when the request specified rehearsals.
+        df.attrs[REHEARSAL_DATES] = {
+            day for day, title in zip(dates, titles[1:]) if re.search(r"\b(rehearsal|retreat)s?\b", title, re.I)
         }
         return df
 
 
-def _drop_events_after(df: pandas.DataFrame, date_to: date) -> pandas.DataFrame:
-    late = [c for c in df.columns if isinstance(c, date) and c > date_to]
-    weights = {d: w for d, w in df.attrs.get(EVENT_WEIGHTS, {}).items() if d <= date_to}
-    df = df.drop(columns=late)
-    df.attrs[EVENT_WEIGHTS] = weights
+def _events_in_range(df: pandas.DataFrame, date_from: date, date_to: date) -> pandas.DataFrame:
+    outside = [c for c in df.columns if isinstance(c, date) and not date_from <= c <= date_to]
+    df = df.drop(columns=outside)
+    df.attrs[EVENT_WEIGHTS] = {d: w for d, w in df.attrs[EVENT_WEIGHTS].items() if d in df.columns}
+    df.attrs[REHEARSAL_DATES] = df.attrs[REHEARSAL_DATES].difference(outside)
+    # With zero events the consistency report would count zero absent marks as "absent for all".
+    if not any(isinstance(c, date) for c in df.columns):
+        return df.iloc[:0]
     return df
