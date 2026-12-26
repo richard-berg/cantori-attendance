@@ -10,7 +10,13 @@ from attendance_report import generate_attendance_report
 from choirgenius import EVENT_WEIGHTS, RETREAT_WEIGHT, ChoirGenius
 from consistency_report import generate_consistency_report
 from projected_report import generate_projected_attendance_report
-from report_utils import _wrap_body, format_absence_totals, format_mismatch_table, format_singers_indented
+from report_utils import (
+    _wrap_body,
+    format_absence_totals,
+    format_mismatch_table,
+    format_singers_indented,
+    format_subtotals_table,
+)
 
 
 class SingerNameTests(TestCase):
@@ -52,6 +58,59 @@ class SingerNameTests(TestCase):
         name = soup.select_one("tbody td")
         self.assertIsNone(name.find(True))
         self.assertEqual(name.get_text(strip=True), self.name)
+
+
+class ReportTableTests(TestCase):
+    voice_part = "Alto <i>1</i> & 2 &amp; 3"
+
+    def assert_literal_cell(self, cell, expected):
+        self.assertIsNone(cell.find(True))
+        self.assertEqual(cell.get_text(), expected)
+
+    def test_email_mismatch_displays_both_addresses_literally(self):
+        monday_email = '"<b>one</b> & &amp;"@example.com'
+        cg_email = '"<i>two</i> & &#38;"@example.com'
+        singers = pandas.DataFrame(
+            [{"Name": "Alex", "cg": "both", "Email": monday_email, "primary_email": cg_email}]
+        )
+
+        soup = BeautifulSoup(format_mismatch_table(singers, "Email", "primary_email"), "html.parser")
+        name, monday_cell, cg_cell = soup.select("tbody td")
+        self.assert_literal_cell(name, "Alex")
+        self.assert_literal_cell(monday_cell, monday_email)
+        self.assert_literal_cell(cg_cell, cg_email)
+
+    def test_voice_mismatch_keeps_one_linked_row_for_repeated_literal_differences(self):
+        other_part = "Alto <i>1</i> & 2 & 3"
+        singers = pandas.DataFrame(
+            {
+                "Name": "Alex",
+                "Email": "alex@example.com",
+                "cg": "both",
+                "Voice Part": self.voice_part,
+                "voice_part": [other_part, other_part, self.voice_part],
+            }
+        )
+
+        soup = BeautifulSoup(format_mismatch_table(singers, "Voice Part", "voice_part"), "html.parser")
+        name, monday_cell, cg_cell = soup.select("tbody td")
+        self.assertEqual(name.a["href"], "mailto:alex@example.com")
+        self.assertEqual(name.a.get_text(), "Alex")
+        self.assert_literal_cell(monday_cell, self.voice_part)
+        self.assert_literal_cell(cg_cell, other_part)
+
+    def test_subtotal_preserves_literal_voice_label_color_and_counts(self):
+        singers = pandas.DataFrame({"Voice Part": [self.voice_part] * 2, "sort_key": 1, "color": "blue"})
+        indicators = {"At<br>Risk": pandas.Series([True, False])}
+
+        soup = BeautifulSoup(format_subtotals_table(singers, indicators), "html.parser")
+        label, count = soup.select("tbody td")
+        self.assert_literal_cell(label, self.voice_part)
+        self.assertIn("background-color: blue;", label["style"])
+        self.assertIn("text-align: center;", count["style"])
+        self.assertEqual(count.get_text(), "1")
+        self.assertEqual(soup.select_one("tfoot td").get_text(), "1")
+        self.assertEqual(len(soup.select("thead th br")), 1)
 
 
 class ReportFooterTests(TestCase):

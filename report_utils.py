@@ -224,14 +224,13 @@ def _table(
             weight = "bold" if j == 0 and not highlight else "normal"
 
             cell_value = row[col_map[col]]
-            if col == "Name":
-                if "Email" in col_map:
-                    link_color = "color: white;" if highlight else ""
-                    cell_value = _singer_link(
-                        cell_value, row[col_map["Email"]], f"text-decoration:none; {link_color}"
-                    )
-                else:
-                    cell_value = escape(str(cell_value))
+            if col == "Name" and "Email" in col_map:
+                link_color = "color: white;" if highlight else ""
+                cell_value = _singer_link(
+                    cell_value, row[col_map["Email"]], f"text-decoration:none; {link_color}"
+                )
+            elif col in ("Name", "Monday", "ChoirGenius", "Voice Part"):
+                cell_value = escape(str(cell_value))
 
             if col == "Name" and highlight:
                 cell_style = f"""
