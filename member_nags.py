@@ -2,7 +2,15 @@ from datetime import date
 from typing import Iterable, List
 import pandas
 
-from report_utils import SINGING_STATES, Email, _fill_and_sort, _wrap_body
+from report_utils import (
+    SINGING_STATES,
+    Email,
+    _fill_and_sort,
+    _merge_roster_and_projections,
+    _wrap_body,
+)
+
+MEMBER_NAG_CC = ("attendance@cantorinewyork.com", "richard.berg@cantorinewyork.com")
 
 
 def generate_member_nags(
@@ -11,19 +19,20 @@ def generate_member_nags(
     cycle_to: date,
 ) -> Iterable[Email]:
 
-    join = roster.merge(projected_attendance, on="Name", how="outer", indicator="projected")
+    join = _merge_roster_and_projections(roster, projected_attendance)
     join = _fill_and_sort(join)
 
-    singing_this_cycle = join[cycle_to].isin(SINGING_STATES)
+    singing_this_cycle = join[f"{cycle_to}_roster"].isin(SINGING_STATES)
+    has_forecast = join["projected"] == "both"
+    singers = join[singing_this_cycle & has_forecast]
 
-    date_cols: List[date] = [c for c in join.columns if isinstance(c, date)]
+    rehearsal_dates = [c for c in projected_attendance.columns if isinstance(c, date)]
+    has_unmarked_rehearsals = singers[rehearsal_dates].isna().any(axis=1)
 
     # Python doesn't have a day-of-month formatter w/o leading zero
     cycle_to_str = cycle_to.strftime("%B") + f" {cycle_to.day}"
 
-    has_unmarked_rehearsals = join[singing_this_cycle & join[date_cols].isna().any(axis=1)]
-
-    for _, row in has_unmarked_rehearsals.iterrows():
+    for _, row in singers[has_unmarked_rehearsals].iterrows():
         first_name = row["Name"].split()[0]
         subject = f"{first_name}, please mark your Cantori attendance"
         body = f"""
@@ -35,7 +44,7 @@ def generate_member_nags(
 
         <p>
         These dates are still unconfirmed:
-        {format_unmarked_dates(row, date_cols)}
+        {format_unmarked_dates(row, rehearsal_dates)}
         </p>
 
         <p>
@@ -46,7 +55,7 @@ def generate_member_nags(
             subject=subject,
             body=_wrap_body(body),
             to=(row["Email"],),
-            cc=("attendance@cantorinewyork.com", "richard.berg@cantorinewyork.com"),
+            cc=MEMBER_NAG_CC,
         )
         yield email
 
