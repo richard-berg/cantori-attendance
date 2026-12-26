@@ -238,8 +238,18 @@ async def trigger_looking_ahead(myTimer: func.TimerRequest) -> None:
         logging.warning("The timer was past due!")
         return
 
-    await send_looking_ahead_report()
-    await send_welcome_emails()
+    try:
+        data = await _build_looking_ahead_data()
+    except CantoriError as e:
+        await send_email(Email("Error generating report", str(e), ERROR_EMAILS))
+        return
+
+    if data is None:
+        logging.info("No next concert cycle this season; skipping Looking Ahead report and welcomes")
+        return
+
+    await send_looking_ahead_report(data=data)
+    await send_welcome_emails(data=data)
 
 
 @app.route(route="looking_ahead_report", methods=[func.HttpMethod.POST])
@@ -254,9 +264,9 @@ async def post_welcome_emails(req: func.HttpRequest) -> func.HttpResponse:
     return func.HttpResponse("Done")
 
 
-async def send_looking_ahead_report(force: bool = False):
+async def send_looking_ahead_report(force: bool = False, *, data: Optional[LookingAheadData] = None):
     try:
-        email, worth_sending = await build_looking_ahead_report()
+        email, worth_sending = await build_looking_ahead_report(data)
         if email is None:
             logging.info("No next concert cycle this season; skipping Looking Ahead report")
         elif worth_sending or force:
@@ -265,9 +275,9 @@ async def send_looking_ahead_report(force: bool = False):
         await send_email(Email("Error generating report", str(e), ERROR_EMAILS))
 
 
-async def send_welcome_emails(force: bool = False):
+async def send_welcome_emails(force: bool = False, *, data: Optional[LookingAheadData] = None):
     try:
-        emails, worth_sending = await build_welcome_emails()
+        emails, worth_sending = await build_welcome_emails(data)
         if worth_sending or force:
             for email in emails:
                 await send_email(email)
@@ -275,15 +285,17 @@ async def send_welcome_emails(force: bool = False):
         await send_email(Email("Error generating report", str(e), ERROR_EMAILS))
 
 
-async def build_looking_ahead_report() -> Tuple[Optional[Email], bool]:
-    data = await _build_looking_ahead_data()
+async def build_looking_ahead_report(data: Optional[LookingAheadData] = None) -> Tuple[Optional[Email], bool]:
+    if data is None:
+        data = await _build_looking_ahead_data()
     if data is None:
         return None, False
     return generate_looking_ahead_report(data)
 
 
-async def build_welcome_emails() -> Tuple[List[Email], bool]:
-    data = await _build_looking_ahead_data()
+async def build_welcome_emails(data: Optional[LookingAheadData] = None) -> Tuple[List[Email], bool]:
+    if data is None:
+        data = await _build_looking_ahead_data()
     if data is None:
         return [], False
     return generate_welcome_emails(data)
