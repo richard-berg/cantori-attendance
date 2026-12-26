@@ -27,7 +27,7 @@ def _apply_redirect(email: Email) -> Email:
     intended = f"To: {', '.join(email.to)}"
     if email.cc:
         intended += f"; Cc: {', '.join(email.cc)}"
-    logging.warning(f"{REDIRECT_SETTING} is set; redirecting email meant for {intended}")
+    logging.warning("%s is set. Redirecting email.", REDIRECT_SETTING)
     return replace(email, subject=f"[{intended}] {email.subject}", to=(redirect_to,), cc=())
 
 
