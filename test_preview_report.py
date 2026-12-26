@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
@@ -54,6 +56,42 @@ class PreviewReportTests(IsolatedAsyncioTestCase):
                     self.assertEqual(path.read_bytes(), body.encode("utf-8"))
 
                 send.assert_not_called()
+
+    async def test_projected_preview_after_last_rehearsal(self):
+        report = "projected_attendance_report"
+        warning = "Nothing to preview; any previous preview file is stale."
+        future = Email("Projected attendance", "<body>Répétition</body>", ("test@example.com",))
+
+        async def assert_stale_warning():
+            with redirect_stdout(StringIO()) as output:
+                self.assertIsNone(await preview_report.preview_report(report))
+            self.assertEqual(output.getvalue().count(warning), 1)
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(preview_report, "OUTPUT_DIR", Path(directory)),
+            patch.object(
+                preview_report,
+                "build_projected_attendance_report",
+                new_callable=AsyncMock,
+                side_effect=[(None, False), (future, False), (None, False)],
+            ),
+            patch.object(function_app, "send_email", new_callable=AsyncMock) as send,
+            patch("graph_email.send_email", send),
+            patch.object(preview_report, "send_email", send, create=True),
+        ):
+            await assert_stale_warning()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+            path = Path(directory) / f"{report}.html"
+            self.assertEqual(await preview_report.preview_report(report), path)
+            previous = path.read_bytes()
+            self.assertEqual(previous, future.body.encode("utf-8"))
+
+            await assert_stale_warning()
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+            self.assertEqual(path.read_bytes(), previous)
+            send.assert_not_called()
 
     async def test_member_nags_preview_only_first_email(self):
         first = Email("First", "<body>First member</body>", ("first@example.com",))
