@@ -12,12 +12,20 @@ Alternatively, run `.venv/Scripts/python.exe preview_report.py attendance_report
 from the project root (use the Python executable in `.venv/bin` on Unix).
 
 The preview fetches live data and writes the email HTML to `previews/` without
-using Microsoft Graph or sending mail. It renders even if the scheduled report
-would not be sent today. Member nags and welcome emails preview only the first
-eligible member; if none is eligible (or, for the looking ahead report, if the
-current cycle is the last of the season), no new file is written. Preview files
-are ignored by git because they may contain personal data. Open the generated
-file in a browser to inspect it.
+using Microsoft Graph or sending mail. Reports render even when they aren't
+scheduled to go out today.
+
+You can preview projected attendance for a future rehearsal before the report
+is due. If no rehearsal remains today or later in the current cycle, there is
+no projected report. The command creates no file and warns that any existing
+preview is stale. It leaves that file unchanged.
+
+Member nags and welcome emails preview only the first eligible member. If none
+is eligible, no new file is written. The looking ahead report also writes no
+file during the last cycle of the season.
+
+Git ignores preview files because they may contain personal data. Open the
+generated file in a browser to inspect it.
 
 ## Looking ahead report
 
