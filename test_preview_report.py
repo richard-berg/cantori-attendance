@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
@@ -60,6 +62,11 @@ class PreviewReportTests(IsolatedAsyncioTestCase):
         warning = "Nothing to preview; any previous preview file is stale."
         future = Email("Projected attendance", "<body>Répétition</body>", ("test@example.com",))
 
+        async def assert_stale_warning():
+            with redirect_stdout(StringIO()) as output:
+                self.assertIsNone(await preview_report.preview_report(report))
+            self.assertEqual(output.getvalue().count(warning), 1)
+
         with (
             TemporaryDirectory() as directory,
             patch.object(preview_report, "OUTPUT_DIR", Path(directory)),
@@ -73,9 +80,7 @@ class PreviewReportTests(IsolatedAsyncioTestCase):
             patch("graph_email.send_email", send),
             patch.object(preview_report, "send_email", send, create=True),
         ):
-            with patch("builtins.print") as output:
-                self.assertIsNone(await preview_report.preview_report(report))
-                output.assert_called_once_with(warning)
+            await assert_stale_warning()
             self.assertEqual(list(Path(directory).iterdir()), [])
 
             path = Path(directory) / f"{report}.html"
@@ -83,9 +88,7 @@ class PreviewReportTests(IsolatedAsyncioTestCase):
             previous = path.read_bytes()
             self.assertEqual(previous, future.body.encode("utf-8"))
 
-            with patch("builtins.print") as output:
-                self.assertIsNone(await preview_report.preview_report(report))
-                output.assert_called_once_with(warning)
+            await assert_stale_warning()
             self.assertEqual(list(Path(directory).iterdir()), [path])
             self.assertEqual(path.read_bytes(), previous)
             send.assert_not_called()
