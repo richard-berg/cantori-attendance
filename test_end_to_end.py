@@ -496,6 +496,35 @@ class ReportTests(EndToEndTestCase):
             },
         )
 
+    async def test_repeated_auditions_report_one_voice_mismatch(self):
+        recipients = ("attendance@example.com", "maintainer@example.com")
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
+        auditions = [("Ben Bass", "2025-26", "Accepted"), ("Ben Bass", "2026-27", "Accepted")]
+        self._patch(
+            patch.multiple(
+                __name__,
+                ROSTER=[("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes")],
+                ACTIVE=[("Ben Bass", "ben@example.com", "Tenor 1")],
+                CONCERTS="Forecast\r,Concert,Concert\r,10-30-2026,10-31-2026\rBen Bass,1,1\r",
+            )
+        )
+
+        for order in (auditions, auditions[::-1]):
+            with patch(f"{__name__}.AUDITIONS", order):
+                for invocation in range(2):
+                    with self.subTest(first_season=order[0][1], invocation=invocation):
+                        self.sent.clear()
+                        await self.run_function("trigger_consistency_report")
+                        report = self.assert_sent(
+                            "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-08 22:00:00 EDT)",
+                            list(recipients),
+                            [],
+                        )
+                        self.assertEqual(
+                            {heading: rows for heading, rows in report.items() if rows},
+                            {"Voice part mismatch": ["Monday ChoirGenius", "Ben Bass Bass 2 Tenor 1"]},
+                        )
+
     async def test_clean_consistency_report_only_sends_on_post(self):
         recipients = ("attendance@example.com", "maintainer@example.com")
         self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))

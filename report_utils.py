@@ -78,7 +78,10 @@ def format_mismatch_table(singers: pandas.DataFrame, monday_col: str, choirgeniu
         return "None"
 
     df = df.rename(columns={monday_col: "Monday", choirgenius_col: "ChoirGenius"})
-    return _table(df, columns=["Name", "Monday", "ChoirGenius"], headers=True)
+    columns = ["Name", "Monday", "ChoirGenius"]
+    # Multiple auditions can repeat a mismatch. Keep distinct mailto links on singer names.
+    row_key = [*columns, "Email"] if "Email" in df.columns else columns
+    return _table(df.drop_duplicates(subset=row_key), columns=columns, headers=True)
 
 
 def format_singers_oneline(singers: pandas.DataFrame) -> str:
