@@ -641,3 +641,53 @@ class ConcertConsistencyTests(TestCase):
         self.assert_no_concert_issues(soup)
         table = soup.find("h2", string="Voice part mismatch").find_next("table")
         self.assertEqual(table.find("tbody").get_text(" ", strip=True), "Alex Soprano Alto")
+
+    def test_same_name_keeps_distinct_mismatch_values_and_contact_links(self):
+        roster, candidates, active, *rest = self.args
+        roster = pandas.concat([roster, roster.iloc[:1].assign(Email="other@example.com")])
+        candidates = pandas.concat([candidates, candidates.iloc[:1].assign(Group="2025-26")])
+        active.loc[0, "voice_part"] = "Alto"
+        active = pandas.concat([active, active.iloc[:1].assign(voice_part="Tenor")])
+
+        email, worth_sending = generate_consistency_report(roster, candidates, active, *rest)
+
+        self.assertTrue(worth_sending)
+        self.assertEqual(email.to, self.recipients)
+        self.assertEqual(email.cc, ())
+        soup = BeautifulSoup(email.body, "html.parser")
+        addresses = soup.find("h2", string="Email address mismatch").find_next("tbody")
+        self.assertEqual(addresses.get_text(" ", strip=True), "Alex other@example.com Alex@example.com")
+        voices = soup.find("h2", string="Voice part mismatch").find_next("tbody")
+        self.assertCountEqual(
+            [(row.a["href"], row.get_text(" ", strip=True)) for row in voices.find_all("tr")],
+            [
+                (f"mailto:{address}", f"Alex Soprano {part}")
+                for address in ("Alex@example.com", "other@example.com")
+                for part in ("Alto", "Tenor")
+            ],
+        )
+
+    def test_only_current_acceptance_flags_an_auditionee_missing_from_roster(self):
+        roster, _, *rest = self.args
+        for result in ("Declined", "Accepted"):
+            candidates = pandas.DataFrame(
+                {
+                    "Name": "New Singer",
+                    "EMAIL": "new@example.com",
+                    "Group": ["2025-26", "2026-27"],
+                    "RESULT": ["Accepted", result],
+                }
+            )
+            for order in (candidates, candidates.iloc[::-1]):
+                with self.subTest(result=result, first_season=order.iloc[0].Group):
+                    email, worth_sending = generate_consistency_report(roster, order, *rest)
+
+                    self.assertEqual(worth_sending, result == "Accepted")
+                    self.assertEqual(email.to, self.recipients)
+                    self.assertEqual(email.cc, ())
+                    soup = BeautifulSoup(email.body, "html.parser")
+                    heading = soup.find("h2", string="Audition status 'Accepted', but not in Roster")
+                    self.assertEqual(
+                        heading.find_next_sibling("p").get_text(strip=True),
+                        "New Singer" if result == "Accepted" else "None",
+                    )
