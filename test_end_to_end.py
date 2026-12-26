@@ -646,6 +646,47 @@ class ReportTests(EndToEndTestCase):
             bullets = BeautifulSoup(message["body"]["content"], "html.parser").select_one("ul").select("li")
             self.assertEqual([b.get_text() for b in bullets], unmarked)
 
+    async def test_member_nags_for_concert_day_rehearsal(self):
+        staff = ("attendance@example.com", "maintainer@example.com")
+        self._patch(patch("member_nags.MEMBER_NAG_CC", staff))
+        # December's blank status is unrelated. Missing Alto has no forecast row at all.
+        roster = [
+            ("Ben Bass", "Bass 2", "Yes", None, "Yes", "Yes"),
+            ("Tess Tenor", "Tenor 1", "Partial", None, "Yes", "Yes"),
+            ("Sam Soprano", "Soprano 1", "Yes", None, "Yes", "Yes"),
+            ("May Be", "Soprano 1", "Maybe", "Yes", "Yes", "Yes"),
+            ("Missing Alto", "Alto 1", "Yes", "Yes", "Yes", "Yes"),
+        ]
+        projected = (
+            "Forecast\r,Rehearsal,Rehearsal,Rehearsal\r,10-15-2026,10-22-2026,10-31-2026\r"
+            "Ben Bass,0,1,0.5\r"
+            "Tess Tenor,,0.5,\r"
+            "Sam Soprano,1,,0\r"
+            "May Be,1,1,\r"
+        )
+        self._patch(patch.multiple(__name__, ROSTER=roster, PROJECTED=projected))
+
+        expected = [("Sam", ["2026-10-22"]), ("Tess", ["2026-10-15", "2026-10-31"])]
+        for invocation in range(2):
+            with self.subTest(invocation=invocation):
+                self.sent.clear()
+                await self.run_function("trigger_member_nags")
+                self.assertEqual(len(self.sent), len(expected))
+                for message, (first, dates) in zip(self.sent, expected, strict=True):
+                    subject = f"{first}, please mark your Cantori attendance"
+                    self.assert_message(message, subject, [f"{first.lower()}@example.com"], list(staff))
+                    soup = BeautifulSoup(message["body"]["content"], "html.parser")
+                    self.assertEqual([li.get_text() for li in soup.select_one("ul").select("li")], dates)
+
+    async def test_member_nags_ignore_blank_concert_when_rehearsals_are_marked(self):
+        roster = [("Ben Bass", "Bass 2", "Yes", None, "Yes", "Yes")]
+        projected = "Forecast\r,Rehearsal\r,10-22-2026\rBen Bass,1\r"
+        self._patch(patch.multiple(__name__, ROSTER=roster, PROJECTED=projected))
+        self._patch(patch("member_nags.MEMBER_NAG_CC", ("attendance@example.com", "maintainer@example.com")))
+
+        await self.run_function("trigger_member_nags")
+        self.assertEqual(len(self.sent), 0)
+
     async def test_member_nags_skip_fully_marked_singers(self):
         projected = (
             "Forecast\r,Rehearsal,Rehearsal,Rehearsal\r,10-08-2026,10-15-2026,10-22-2026\r"
