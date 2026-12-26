@@ -357,6 +357,102 @@ class ReportTests(EndToEndTestCase):
             },
         )
 
+    def assert_attendance_report(self, rehearsal_date: str) -> None:
+        report = self.assert_sent(
+            f"Attendance Report for {rehearsal_date}", [ATTENDANCE, SENDER, SECTION_LEADERS]
+        )
+        self.assertIn(f"This Week ({rehearsal_date})", report)
+
+    async def assert_no_attendance_report(self) -> None:
+        await self.run_function("trigger_attendance_report")
+        self.assertEqual(len(self.sent), 0)
+
+        req = func.HttpRequest("POST", "https://localhost/api/attendance_report", body=b"")
+        await self.run_function("post_attendance_report", req=req)
+        self.assertEqual(len(self.sent), 0)
+
+    async def test_thursday_attendance_report_uses_last_available_rehearsal(self):
+        # Thursday night in New York, a week after the last actual rehearsal.
+        self.set_time(real.datetime(2026, 10, 16, 2, 0, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_attendance_report")
+        self.assert_attendance_report("2026-10-08")
+
+        content = self.sent[0]["body"]["content"]
+        self.assertIn("then fix attendance for 2026-10-08 in ChoirGenius.", content)
+        self.assertNotIn("tonight's attendance", content)
+
+    async def test_friday_skips_delayed_attendance_report(self):
+        self.set_time(real.datetime(2026, 10, 17, 2, 0, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_attendance_report")
+        self.assertEqual(len(self.sent), 0)
+
+    async def test_saturday_attendance_report_for_same_day_retreat(self):
+        self.set_time(real.datetime(2026, 9, 27, 2, 0, tzinfo=real.timezone.utc))
+        await self.run_function("trigger_attendance_report")
+        self.assert_attendance_report("2026-09-26")
+
+    async def test_thursday_before_first_rehearsal_skips_attendance_report(self):
+        self.set_time(real.datetime(2026, 9, 25, 2, 0, tzinfo=real.timezone.utc))
+        await self.assert_no_attendance_report()
+
+    async def test_thursday_skips_incomplete_attendance_exports(self):
+        self.set_time(real.datetime(2026, 10, 16, 2, 0, tzinfo=real.timezone.utc))
+        for export, csv in (("ACTUAL", ACTUAL), ("PROJECTED", PROJECTED)):
+            # Keep all three headers, either alone or followed by just the first member.
+            for member_rows in (0, 1):
+                truncated = "".join(csv.splitlines(keepends=True)[: 3 + member_rows])
+                with self.subTest(export=export, member_rows=member_rows), patch(
+                    f"{__name__}.{export}", truncated
+                ):
+                    self.sent.clear()
+                    await self.assert_no_attendance_report()
+
+    async def test_thursday_skips_missing_projection_for_latest_rehearsal(self):
+        self.set_time(real.datetime(2026, 10, 16, 2, 0, tzinfo=real.timezone.utc))
+        with patch(f"{__name__}.PROJECTED", PROJECTED.replace("10-08-2026", "10-07-2026")):
+            await self.assert_no_attendance_report()
+
+    async def test_thursday_skips_attendance_truncated_before_first_value(self):
+        self.set_time(real.datetime(2026, 10, 16, 2, 0, tzinfo=real.timezone.utc))
+        truncated = f"Attendance\r,Rehearsal\r,10-08-2026\r{ROSTER[0][0]},"
+        with patch(f"{__name__}.ACTUAL", truncated):
+            await self.assert_no_attendance_report()
+
+    async def test_thursday_skips_attendance_with_all_values_missing(self):
+        self.set_time(real.datetime(2026, 10, 16, 2, 0, tzinfo=real.timezone.utc))
+        actual = "Attendance\r,Rehearsal\r,10-08-2026\r" + "".join(f"{name},\r" for name, *_ in ROSTER)
+        with patch(f"{__name__}.ACTUAL", actual):
+            await self.assert_no_attendance_report()
+
+    async def test_explicit_zero_attendance_is_not_an_empty_export(self):
+        actual = "Attendance\r,Rehearsal\r,10-08-2026\r" + "".join(f"{name},0\r" for name, *_ in ROSTER)
+        with patch(f"{__name__}.ACTUAL", actual):
+            await self.run_function("trigger_attendance_report")
+        self.assert_attendance_report("2026-10-08")
+
+    async def test_post_attendance_report_at_7pm_new_york_cutoff(self):
+        cutoff = real.datetime(2026, 10, 8, 23, 0, tzinfo=real.timezone.utc)
+        for now, rehearsal_date, range_end in (
+            (cutoff - real.timedelta(seconds=1), "2026-10-01", "10-08-2026"),
+            (cutoff, "2026-10-08", "10-09-2026"),
+            (cutoff + real.timedelta(minutes=30), "2026-10-08", "10-09-2026"),
+        ):
+            with self.subTest(now=now):
+                self.sent.clear()
+                self.calls.clear()
+                self.set_time(now)
+                req = func.HttpRequest("POST", "https://localhost/api/attendance_report", body=b"")
+                await self.run_function("post_attendance_report", req=req)
+                self.assert_attendance_report(rehearsal_date)
+
+                # ChoirGenius is queried one day past the last date to include.
+                actual_range_ends = [
+                    call.form["range_end[date]"]
+                    for call in self.calls_to(CHOIRGENIUS, "POST")
+                    if call.url.name == "attendance_grid_report"
+                ]
+                self.assertEqual(actual_range_ends, [range_end])
+
     async def test_projected_attendance_report(self):
         self.set_time(real.datetime(2026, 10, 15, 18, 0, tzinfo=real.timezone.utc))
         await self.run_function("trigger_projected_attendance_report")
