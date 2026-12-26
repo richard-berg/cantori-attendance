@@ -431,6 +431,66 @@ class LookingAheadScheduleTests(EndToEndTestCase):
                 self.assertEqual(len(self.calls_to(GRAPH)), graph_calls_before)
 
 
+class MemberGreetingTests(EndToEndTestCase):
+    def assert_greeting(self, message: dict, first: str, calendar_links: list[str]) -> BeautifulSoup:
+        soup = BeautifulSoup(message["body"]["content"], "html.parser")
+        self.assertEqual([h.get_text() for h in soup.select("h2")], [f"Dear {first},"])
+        self.assertEqual(soup.select("h2 *"), [])
+        links = soup.select('a[href="https://cantori.choirgenius.com/calendar/events"]')
+        self.assertEqual([link.get_text() for link in links], calendar_links)
+        return soup
+
+    async def test_reminder_preserves_literal_first_name(self):
+        first = "<i>Sam</i>&Lee&amp;"
+        name = f"{first} Singer"
+        staff = ("attendance@example.com", "maintainer@example.com")
+        self._patch(patch("member_nags.MEMBER_NAG_CC", staff))
+        with patch.multiple(
+            __name__,
+            ROSTER=[(name, "Soprano 1", "Yes", "Yes", "Yes", "Yes")],
+            PROJECTED=f"Forecast\r,Rehearsal,Rehearsal\r,10-15-2026,10-22-2026\r{name},1,\r",
+            _email=lambda _: "singer@example.com",
+        ):
+            await self.run_function("trigger_member_nags")
+
+        self.assert_sent(f"{first}, please mark your Cantori attendance", ["singer@example.com"], list(staff))
+        soup = self.assert_greeting(self.sent[0], first, ["mark your attendance plans", "in ChoirGenius"])
+        self.assertIn("through October 31", soup.get_text())
+        self.assertEqual([li.get_text() for li in soup.select_one("ul").select("li")], ["2026-10-22"])
+
+    async def test_welcomes_preserve_literal_first_names(self):
+        returning = "<i>Rae</i>&Co&amp;"
+        joining = "Jo<b>&Lee</b>&amp;"
+        member = f"{returning} Member"
+        auditionee = f"{joining} Auditionee"
+        addresses = {member: "returning@example.com", auditionee: "joining@example.com"}
+        staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")
+        self._patch(patch("looking_ahead_report.WELCOME_CC", staff))
+        with patch.multiple(
+            __name__,
+            ROSTER=[
+                (member, "Alto 1", "No", "Yes", "Yes", "Yes"),
+                (auditionee, "Tenor 1", "", "Yes", "Yes", "Yes"),
+            ],
+            AUDITIONS=[(auditionee, "2026-27", "Accepted")],
+            _email=addresses.__getitem__,
+        ):
+            req = func.HttpRequest("POST", "https://localhost/api/welcome_emails", body=b"")
+            await self.run_function("post_welcome_emails", req=req)
+
+        expected = [
+            (returning, f"Welcome back to Cantori, {returning}!", addresses[member]),
+            (joining, f"Welcome to Cantori, {joining}!", addresses[auditionee]),
+        ]
+        self.assertEqual(len(self.sent), 2)
+        for message, (first, subject, address) in zip(self.sent, expected, strict=True):
+            with self.subTest(first=first):
+                self.assert_message(message, subject, [address], list(staff))
+                soup = self.assert_greeting(message, first, ["mark your attendance plans"])
+                self.assertIn("Our first rehearsal is on Thursday, November 5.", soup.get_text())
+                self.assertIn("through December 20", soup.get_text())
+
+
 class ReportTests(EndToEndTestCase):
     maxDiff = None
 
