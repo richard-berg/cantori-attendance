@@ -1,4 +1,5 @@
 from datetime import date
+from html import escape
 from typing import Iterable, List
 import pandas
 
@@ -36,7 +37,7 @@ def generate_member_nags(
         first_name = row["Name"].split()[0]
         subject = f"{first_name}, please mark your Cantori attendance"
         body = f"""
-        <h2>Dear {first_name},</h2>
+        <h2>Dear {escape(first_name)},</h2>
 
         <p>
         Please <a href="https://cantori.choirgenius.com/calendar/events">mark your attendance plans</a> for the current Cantori cycle (through {cycle_to_str}).

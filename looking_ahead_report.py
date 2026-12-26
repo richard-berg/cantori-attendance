@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import date, timedelta
+from html import escape
 from typing import List, Optional, Tuple
 
 import pandas
@@ -225,7 +226,7 @@ def _welcome_email(row: pandas.Series, data: LookingAheadData, returning: bool) 
         greeting = f"Welcome to Cantori! We're thrilled that you'll be joining us for the {next_name} cycle (concert on {concert})."
 
     body = f"""
-    <h2>Dear {first_name},</h2>
+    <h2>Dear {escape(first_name)},</h2>
 
     <p>{greeting}</p>
 
