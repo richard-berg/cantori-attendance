@@ -71,7 +71,7 @@ def generate_consistency_report(
     marked_no_but_might_sing = marked_no & might_sing_this_cycle
     marked_partial_but_not_partial = marked_partial & ~join[cycle_to].isin(PARTIAL_STATES)
     partial_roster_but_marked_nonpartial = (
-        join[cycle_to].isin(PARTIAL_STATES) & ~marked_partial & marked_something
+        join[cycle_to].isin(PARTIAL_STATES) & (marked_yes | marked_no)
     )
     marked_yes_but_not_singing = marked_yes & join[cycle_to].isin(NO_STATES + MAYBE_STATES)
 
