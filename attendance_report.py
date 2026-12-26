@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Tuple
+from typing import Optional, Tuple
 import pandas
 from choirgenius import EVENT_WEIGHTS
 from report_utils import (
@@ -70,19 +70,20 @@ def generate_attendance_report(
     current_nyc_date: date,
     cycle_from: date,
     cycle_to: date,
-) -> Tuple[Email, bool]:
-    """Returns: Email, worth_sending"""
+) -> Tuple[Optional[Email], bool]:
+    """Return the report and its scheduled eligibility, or no report without a rehearsal date."""
 
     past_rehearsals = [c for c in actual_attendance.columns if isinstance(c, date)]
-    first_rehearsal = min(past_rehearsals) if past_rehearsals else cycle_from
-    most_recent_rehearsal = max(past_rehearsals) if past_rehearsals else None
-    today_is_thursday = current_nyc_date.weekday == 3
+    if not past_rehearsals:
+        return None, False
+
+    first_rehearsal = min(past_rehearsals)
+    most_recent_rehearsal = max(past_rehearsals)
+    today_is_thursday = current_nyc_date.weekday() == 3
     worth_sending = today_is_thursday or most_recent_rehearsal == current_nyc_date
 
     future_rehearsals = [
-        c
-        for c in projected_attendance.columns
-        if isinstance(c, date) and (most_recent_rehearsal is None or c > most_recent_rehearsal)
+        c for c in projected_attendance.columns if isinstance(c, date) and c > most_recent_rehearsal
     ]
 
     actual_attendance["Attended"] = (actual_attendance[past_rehearsals] > 0).sum(axis=1)
@@ -113,15 +114,10 @@ def generate_attendance_report(
 
     at_risk = singing_this_cycle & (join.Absences_total >= 3)
 
-    if most_recent_rehearsal is not None:
-        present_tonight = (join[f"{most_recent_rehearsal}_actual"] > 0).fillna(False)
-        partial_tonight = (join[f"{most_recent_rehearsal}_actual"] == 0.5).fillna(False)
-        absent_tonight = singing_this_cycle & ~present_tonight
-        marked_absent = join[f"{most_recent_rehearsal}_projected"] == 0
-    else:
-        present_tonight = partial_tonight = absent_tonight = marked_absent = pandas.Series(
-            False, index=join.index
-        )
+    present_tonight = (join[f"{most_recent_rehearsal}_actual"] > 0).fillna(False)
+    partial_tonight = (join[f"{most_recent_rehearsal}_actual"] == 0.5).fillna(False)
+    absent_tonight = singing_this_cycle & ~present_tonight
+    marked_absent = join[f"{most_recent_rehearsal}_projected"] == 0
 
     join["Excused"] = marked_absent.fillna(False).map(lambda x: "Marked" if x else "AWOL?")
     join["Absence_number"] = join.Absences_actual.map(_format_absence_number)
