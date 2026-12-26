@@ -23,15 +23,16 @@ def generate_member_nags(
     join = _fill_and_sort(join)
 
     singing_this_cycle = join[f"{cycle_to}_roster"].isin(SINGING_STATES)
+    has_forecast = join["projected"] == "both"
+    singers = join[singing_this_cycle & has_forecast]
 
     rehearsal_dates = [c for c in projected_attendance.columns if isinstance(c, date)]
+    has_unmarked_rehearsals = singers[rehearsal_dates].isna().any(axis=1)
 
     # Python doesn't have a day-of-month formatter w/o leading zero
     cycle_to_str = cycle_to.strftime("%B") + f" {cycle_to.day}"
 
-    has_unmarked_rehearsals = join[singing_this_cycle & join[rehearsal_dates].isna().any(axis=1)]
-
-    for _, row in has_unmarked_rehearsals.iterrows():
+    for _, row in singers[has_unmarked_rehearsals].iterrows():
         first_name = row["Name"].split()[0]
         subject = f"{first_name}, please mark your Cantori attendance"
         body = f"""

@@ -577,12 +577,13 @@ class ReportTests(EndToEndTestCase):
     async def test_member_nags_for_concert_day_rehearsal(self):
         staff = ("attendance@example.com", "maintainer@example.com")
         self._patch(patch("member_nags.MEMBER_NAG_CC", staff))
-        # December's blank roster status must neither trigger a reminder nor appear in its list.
+        # December's blank status is unrelated. Missing Alto has no forecast row at all.
         roster = [
             ("Ben Bass", "Bass 2", "Yes", None, "Yes", "Yes"),
             ("Tess Tenor", "Tenor 1", "Partial", None, "Yes", "Yes"),
             ("Sam Soprano", "Soprano 1", "Yes", None, "Yes", "Yes"),
             ("May Be", "Soprano 1", "Maybe", "Yes", "Yes", "Yes"),
+            ("Missing Alto", "Alto 1", "Yes", "Yes", "Yes", "Yes"),
         ]
         projected = (
             "Forecast\r,Rehearsal,Rehearsal,Rehearsal\r,10-15-2026,10-22-2026,10-31-2026\r"
