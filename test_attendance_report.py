@@ -10,7 +10,48 @@ from attendance_report import generate_attendance_report
 from choirgenius import EVENT_WEIGHTS, RETREAT_WEIGHT, ChoirGenius
 from consistency_report import generate_consistency_report
 from projected_report import generate_projected_attendance_report
-from report_utils import _wrap_body
+from report_utils import _wrap_body, format_absence_totals, format_mismatch_table, format_singers_indented
+
+
+class SingerNameTests(TestCase):
+    name = """Alex & "Sam" <i>O'Neil</i> &amp; Co"""
+    address = '"alto &amp; one"@example.com'
+
+    def setUp(self):
+        self.singers = pandas.DataFrame([{"Name": self.name, "Email": self.address, "color": "blue"}])
+
+    def assert_singer_link(self, container):
+        self.assertEqual([tag.name for tag in container.find_all(True)], ["a"])
+        link = container.a
+        self.assertEqual(link.get_text(strip=True), self.name)
+        self.assertEqual(set(link.attrs), {"href", "style"})
+        self.assertEqual(link["href"], f"mailto:{self.address}")
+        self.assertIn("color: white;", link["style"])
+
+    def test_indented_list_preserves_literal_name_and_section_style(self):
+        soup = BeautifulSoup(format_singers_indented(self.singers), "html.parser")
+        self.assert_singer_link(soup.p)
+        self.assertIn("background-color: blue;", soup.a["style"])
+        self.assertIn("display: inline-block;", soup.a["style"])
+
+    def test_absence_table_preserves_literal_name_and_emphasis(self):
+        singers = self.singers.assign(sort_key=1, Absences_total=4, Absences_actual=3, Partials=1)
+        soup = BeautifulSoup(format_absence_totals(singers), "html.parser")
+        name, projected, actual, late = soup.select("tbody td")
+        self.assert_singer_link(name)
+        self.assertIn("background-color: blue;", name["style"])
+        self.assertIn("font-weight: normal;", name["style"])
+        self.assertEqual(len(soup.select("thead br")), 2)
+        self.assertEqual(projected.b.get_text(), "4")
+        self.assertIn("background-color: #FDFD96;", projected.b["style"])
+        self.assertEqual([cell.get_text(strip=True) for cell in (actual, late)], ["3", "1"])
+
+    def test_email_mismatch_keeps_name_literal_without_a_link(self):
+        singers = self.singers.assign(cg="both", primary_email="other@example.com")
+        soup = BeautifulSoup(format_mismatch_table(singers, "Email", "primary_email"), "html.parser")
+        name = soup.select_one("tbody td")
+        self.assertIsNone(name.find(True))
+        self.assertEqual(name.get_text(strip=True), self.name)
 
 
 class ReportFooterTests(TestCase):
