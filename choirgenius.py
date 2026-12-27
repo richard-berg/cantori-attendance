@@ -103,11 +103,14 @@ def _is_cancelled(title: str) -> bool:
     marker = r"cancel(?:led|ed|lation)?\b"
     # Preserve any separate positive cancellation elsewhere in the same title.
     remaining = re.sub(r"\b(?:not|never|no)\s+" + marker, "", title, flags=re.I)
-    return re.search(
-        r"\b" + marker + r"|\bno\s+(?:[\w-]+(?::\d{2})?\s+)*(?:rehearsal|retreat)s?\b",
-        remaining,
-        re.I,
-    ) is not None
+    # Recognize event qualifiers, not prose such as "No changes to Thursday Rehearsal".
+    qualifier = (
+        r"mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?"
+        r"|fall|autumn|winter|spring|summer|morning|afternoon|evening|choir|full|dress|sectional"
+        r"|\d{1,2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?"
+    )
+    no_event = rf"\bno\s+(?:(?:{qualifier})\s+)*(?:rehearsal|retreat)s?\b"
+    return re.search(r"\b" + marker + "|" + no_event, remaining, re.I) is not None
 
 
 class ChoirGenius:

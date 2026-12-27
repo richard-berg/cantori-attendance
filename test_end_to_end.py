@@ -1347,10 +1347,12 @@ class ActualAttendanceTests(AttendanceEvidenceCase):
                     self.assertNotIn(warning, self.sent[0]["body"]["content"])
 
     async def test_explicitly_not_cancelled_still_counts(self):
-        actual = ACTUAL.replace(",Rehearsal\r", ",Rehearsal (NOT CANCELLED)\r")
-        with patch(__name__ + ".ACTUAL", actual):
-            await self.run_function("trigger_attendance_report")
-        self.assert_report("2026-10-08")
+        for title in ("Rehearsal (NOT CANCELLED)", "No changes to Thursday Rehearsal"):
+            actual = ACTUAL.replace(",Rehearsal\r", f",{title}\r")
+            with self.subTest(title=title), patch(__name__ + ".ACTUAL", actual):
+                self.sent.clear()
+                await self.run_function("trigger_attendance_report")
+                self.assert_report("2026-10-08")
 
     async def test_cancelled_actual_does_not_reappear_in_projected_risk(self):
         actual = ACTUAL.replace(",Rehearsal\r", ",Rehearsal (canceled)\r")
@@ -1361,7 +1363,9 @@ class ActualAttendanceTests(AttendanceEvidenceCase):
         self.assertEqual(report["At risk (3+ projected absences):"][-1], "Zoë Alto 3 2 0")
 
     async def test_earlier_cancellation_overrides_stale_forecast_only_for_that_date(self):
-        for title in ("Rehearsal (Cancelled)", "No Thursday Rehearsal", "No 7:30 PM Rehearsal"):
+        for title in (
+            "Rehearsal (Cancelled)", "No Thursday Rehearsal", "No 7:30 PM Rehearsal", "No 7:30PM Rehearsal"
+        ):
             actual = ACTUAL.replace(",Rehearsal,", f",{title},")
             with self.subTest(title=title), patch(__name__ + ".ACTUAL", actual):
                 self.sent.clear()
@@ -1446,7 +1450,8 @@ class ReminderEvidenceTests(AttendanceEvidenceCase):
 
     async def test_no_rehearsals_or_no_rows_produces_no_reminders(self):
         for title in (
-            "Concert", "Cancelled Rehearsal", "No Rehearsal", "Meeting", "No Thursday Rehearsal", "No Fall Retreat"
+            "Concert", "Cancelled Rehearsal", "No Rehearsal", "Meeting", "No Thursday Rehearsal", "No Fall Retreat",
+            "No 7:30 PM Rehearsal", "No 7:30PM Rehearsal",
         ):
             forecast = f"Forecast\r,{title}\r,10-15-2026\rBen Bass,\r"
             with self.subTest(title=title), patch(__name__ + ".PROJECTED", forecast):
