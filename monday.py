@@ -63,7 +63,8 @@ def _parse_voice_part_column(json_response) -> dict[str, dict[str, str]]:
 
 
 def _raise_for_graphql_errors(payload: dict[str, Any]) -> None:
-    if payload.get("errors"):
+    errors = payload.get("errors", [])
+    if not isinstance(errors, list) or errors:
         raise RuntimeError("Monday.com query returned GraphQL errors")
 
 

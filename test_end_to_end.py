@@ -328,9 +328,11 @@ class FunctionRegistrationTests(EndToEndTestCase):
 class MondayResponseTests(EndToEndTestCase):
     now = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
     staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")
+    consistency_staff = staff[:2]
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", self.consistency_staff))
         self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.staff))
         self._patch(patch("looking_ahead_report.WELCOME_CC", self.staff))
 
@@ -389,8 +391,6 @@ class MondayResponseTests(EndToEndTestCase):
             self.assert_message(message, subject, [to], staff)
 
     async def test_empty_auditions_still_report_consistency_issues(self):
-        recipients = ("attendance@example.com", "maintainer@example.com")
-        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
         self._patch(patch(f"{__name__}.AUDITIONS", []))
 
         for count in (1, 2):
@@ -399,7 +399,7 @@ class MondayResponseTests(EndToEndTestCase):
             report = self.assert_message(
                 self.sent[-1],
                 "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-17 09:00:00 EDT)",
-                list(recipients),
+                list(self.consistency_staff),
                 [],
             )
             self.assertEqual(report["Audition status 'Accepted', but not in Roster"], [])
@@ -427,6 +427,28 @@ class MondayResponseTests(EndToEndTestCase):
             for name in ("consistency_report", "looking_ahead_report", "welcome_emails"):
                 with self.subTest(status=status, function=name):
                     await self._assert_board_failure(monday.AUDITION_BOARD_ID, status, "synthetic-error", name)
+
+    async def _assert_malformed_errors_block_mail(self, board_id: str) -> None:
+        def malformed(call: Call):
+            payload = self._monday(call)
+            if call.json["variables"]["boardId"] == board_id:
+                payload["errors"] = {}
+            return payload
+
+        self.route("POST", "api.monday.com/v2", malformed)
+        for name in ("consistency_report", "looking_ahead_report", "welcome_emails"):
+            with self.subTest(function=name):
+                req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+                with self.assertRaisesRegex(RuntimeError, "GraphQL"):
+                    await self.run_function(f"post_{name}", req=req)
+                self.assertEqual(self.calls_to(GRAPH), [])
+
+    async def test_malformed_errors_with_empty_auditions_block_mail(self):
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+        await self._assert_malformed_errors_block_mail(monday.AUDITION_BOARD_ID)
+
+    async def test_malformed_roster_errors_block_mail(self):
+        await self._assert_malformed_errors_block_mail(monday.ROSTER_BOARD_ID)
 
 
 class LookingAheadScheduleTests(EndToEndTestCase):
