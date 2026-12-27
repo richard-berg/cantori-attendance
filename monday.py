@@ -1,4 +1,5 @@
 import json
+import re
 from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
@@ -13,15 +14,22 @@ AUDITION_BOARD_ID = "3767283316"
 
 
 def _roster_column_key(title: str) -> str | date:
-    # A concert range such as "Oct 30-31, 2026" is keyed by its last day.
-    end_date = title
-    try:
-        if "-" in title:
-            first_date = title[title.index(" ") + 1 : title.index("-") + 1]
-            end_date = title.replace(first_date, "")
-        return datetime.strptime(end_date, "%b %d, %Y").date()
-    except ValueError:
+    """Parse concert dates and same-month ranges without losing a malformed cycle."""
+    header = title.strip()
+    match = re.fullmatch(r"([A-Za-z]+)\s+(\d{1,2})(?:\s*-\s*(\d{1,2}))?,\s+(\d{4})", header)
+    if not match:
+        if re.match(r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d", header, re.I):
+            raise ValueError("Malformed concert date")
         return title
+
+    month, first, last, year = match.groups()
+    start = datetime.strptime(f"{month} {first}, {year}", "%b %d, %Y").date()
+    if last is None:
+        return start
+    end = start.replace(day=int(last))
+    if end < start:
+        raise ValueError("Reversed concert dates")
+    return end
 
 
 def _parse_roster_item(
@@ -130,7 +138,9 @@ async def get_monday_roster(api_key: str) -> pandas.DataFrame:
               title
               settings_str
             }
+            items_count
             items_page(limit:500) {
+                cursor
                 items {
                     name
                     column_values {
@@ -145,7 +155,28 @@ async def get_monday_roster(api_key: str) -> pandas.DataFrame:
     }
     """
     results = await _query_monday(api_key, ROSTER_BOARD_ID, query)
-    return _parse_roster_query(results)
+    try:
+        items = _board_items(results)
+        board = results["data"]["boards"][0]
+        page = board["items_page"]
+        count = board["items_count"]
+        if not items or type(count) is not int or count != len(items) or count > 500:
+            raise ValueError
+        if page.get("cursor") is not None or (count == 500 and "cursor" not in page):
+            raise ValueError
+
+        # Compare source fields before optional voice metadata is added.
+        fields = [
+            {_roster_column_key(value["column"]["title"]) for value in item["column_values"]}
+            for item in items
+        ]
+        if not {"Email", "Voice Part", "Chorus Emails"}.issubset(fields[0]):
+            raise ValueError
+        if not any(isinstance(field, date) for field in fields[0]) or any(row != fields[0] for row in fields):
+            raise ValueError
+        return _parse_roster_query(results)
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError, StopIteration):
+        raise ValueError("Incomplete Monday roster") from None
 
 
 async def get_monday_auditions(api_key: str) -> pandas.DataFrame:
@@ -179,7 +210,10 @@ async def _query_monday(api_key: str, board_id: str, graphql_query: str) -> Any:
     outer_json = {"query": graphql_query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
+    response.raise_for_status()
     if response.status_code != httpx.codes.OK:
-        raise RuntimeError(f"Monday.com query failed (HTTP {response.status_code})")
-
-    return json.loads(response.text)
+        raise ValueError("Incomplete Monday response")
+    payload = json.loads(response.text)
+    if not isinstance(payload, dict) or payload.get("errors") or not payload.get("data"):
+        raise ValueError("Incomplete Monday query")
+    return payload

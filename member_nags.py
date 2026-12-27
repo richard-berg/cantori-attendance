@@ -1,39 +1,65 @@
+import re
+import unicodedata
 from datetime import date
 from html import escape
 from typing import Iterable, List
 import pandas
 
-from report_utils import (
-    SINGING_STATES,
-    Email,
-    _fill_and_sort,
-    _merge_roster_and_projections,
-    _wrap_body,
-)
+from choirgenius import has_rows, rehearsal_dates, unique_names, valid_attendance_rows
+from report_utils import SINGING_STATES, Email, _wrap_body
 
 MEMBER_NAG_CC = ("attendance@cantorinewyork.com", "richard.berg@cantorinewyork.com")
+
+
+def _valid_recipient(address: object) -> bool:
+    """Require one mailbox, retaining international names and plus addressing."""
+    if not isinstance(address, str) or address.count("@") != 1 or not address.isprintable():
+        return False
+    local, domain = address.split("@")
+    if not local or local.startswith(".") or local.endswith(".") or ".." in local:
+        return False
+    if any(
+        not (char.isalnum() or char in ".!#$%&'*+/=?^_`{|}~-" or unicodedata.category(char).startswith("M"))
+        for char in local
+    ):
+        return False
+    try:
+        domain = domain.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    local_bytes = len(local.encode("utf-8"))
+    labels = domain.split(".")
+    return (
+        local_bytes <= 64
+        and local_bytes + 1 + len(domain) <= 254
+        and len(labels) >= 2
+        and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label) for label in labels)
+    )
 
 
 def generate_member_nags(
     projected_attendance: pandas.DataFrame,
     roster: pandas.DataFrame,
     cycle_to: date,
+    *,
+    since: date = date.min,
 ) -> Iterable[Email]:
+    date_cols = rehearsal_dates(projected_attendance, since, cycle_to)
+    if not date_cols or not has_rows(roster, "Name", "Email", "sort_key", cycle_to):
+        return
 
-    join = _merge_roster_and_projections(roster, projected_attendance)
-    join = _fill_and_sort(join)
-
-    singing_this_cycle = join[f"{cycle_to}_roster"].isin(SINGING_STATES)
-    has_forecast = join["projected"] == "both"
-    singers = join[singing_this_cycle & has_forecast]
-
-    rehearsal_dates = [c for c in projected_attendance.columns if isinstance(c, date)]
-    has_unmarked_rehearsals = singers[rehearsal_dates].isna().any(axis=1)
+    singing = roster[cycle_to].isin(SINGING_STATES) & unique_names(roster)
+    singers = roster.loc[singing & roster.Email.map(_valid_recipient), ["Name", "Email", "sort_key"]]
+    valid = valid_attendance_rows(projected_attendance, date_cols)
+    unmarked = projected_attendance[date_cols].isna().any(axis=1)
+    plans = projected_attendance.loc[valid & unmarked, ["Name", *date_cols]]
+    # Join only actual forecast records. An outer join fabricates blanks for missing members.
+    reminders = singers.merge(plans, on="Name", how="inner").sort_values(["sort_key", "Name"])
 
     # Python doesn't have a day-of-month formatter w/o leading zero
     cycle_to_str = cycle_to.strftime("%B") + f" {cycle_to.day}"
 
-    for _, row in singers[has_unmarked_rehearsals].iterrows():
+    for _, row in reminders.iterrows():
         first_name = row["Name"].split()[0]
         subject = f"{first_name}, please mark your Cantori attendance"
         body = f"""
@@ -45,7 +71,7 @@ def generate_member_nags(
 
         <p>
         These dates are still unconfirmed:
-        {format_unmarked_dates(row, rehearsal_dates)}
+        {format_unmarked_dates(row, date_cols)}
         </p>
 
         <p>

@@ -10,7 +10,7 @@ import yarl
 from azure.identity.aio import DefaultAzureCredential
 from azure.keyvault.secrets.aio import SecretClient
 
-from choirgenius import ChoirGenius, EventType
+from choirgenius import ChoirGenius, EventType, MissingAttendanceRows
 from graph_email import send_email
 from member_nags import generate_member_nags
 from monday import get_monday_auditions, get_monday_roster
@@ -74,30 +74,33 @@ async def post_attendance_report(req: func.HttpRequest) -> func.HttpResponse:
 async def send_attendance_report(force: bool = False):
     try:
         email, worth_sending = await build_attendance_report()
-        if worth_sending or force:
+        if email is not None and (worth_sending or force):
             await send_email(email)
     except CantoriError as e:
         await send_email(Email("Error generating report", str(e), ERROR_EMAILS))
 
 
-async def build_attendance_report() -> Tuple[Email, bool]:
+async def build_attendance_report() -> Tuple[Optional[Email], bool]:
     roster = await get_roster()
 
     current_nyc_time = datetime.now(ZoneInfo("America/New_York"))
     current_nyc_date = current_nyc_time.date()
     cycle_from, cycle_to = _determine_concert_cycle(roster, current_nyc_date)
 
-    # exclude today's rehearsal stats, until 7PM New York time
-    if current_nyc_time.hour <= 19:
+    # Include today's rehearsal starting at 7 PM New York time.
+    if current_nyc_time.hour < 19:
         rehearsals_to = current_nyc_date - timedelta(days=1)
     else:
         rehearsals_to = current_nyc_date
 
     async with await _get_choirgenius() as cg:
-        actual_attendance, projected_attendance = await gather(
-            cg.get_rehearsal_attendance(cycle_from, rehearsals_to),
-            cg.get_projected_attendance(cycle_from, cycle_to, EventType.REHEARSAL),
-        )
+        try:
+            actual_attendance, projected_attendance = await gather(
+                cg.get_rehearsal_attendance(cycle_from, rehearsals_to),
+                cg.get_projected_attendance(cycle_from, cycle_to, EventType.REHEARSAL),
+            )
+        except MissingAttendanceRows:
+            return None, False
 
     return generate_attendance_report(
         actual_attendance, projected_attendance, roster, current_nyc_date, cycle_from, cycle_to
@@ -223,11 +226,14 @@ async def build_member_nags() -> Iterable[Email]:
     cycle_from, cycle_to = _determine_concert_cycle(roster, current_nyc_date)
 
     async with await _get_choirgenius() as cg:
-        projected_attendance = await cg.get_projected_attendance(
-            current_nyc_date, cycle_to, EventType.REHEARSAL
-        )
+        try:
+            projected_attendance = await cg.get_projected_attendance(
+                current_nyc_date, cycle_to, EventType.REHEARSAL
+            )
+        except MissingAttendanceRows:
+            return []
 
-    return generate_member_nags(projected_attendance, roster, cycle_to)
+    return generate_member_nags(projected_attendance, roster, cycle_to, since=current_nyc_date)
 
 
 # 9AM Eastern daily, September to May. Only sends on the midpoint of each
