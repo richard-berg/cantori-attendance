@@ -12,43 +12,83 @@ ROSTER_BOARD_ID = "18414062540"
 AUDITION_BOARD_ID = "3767283316"
 
 
+def _roster_column_key(title: str) -> str | date:
+    # A concert range such as "Oct 30-31, 2026" is keyed by its last day.
+    end_date = title
+    try:
+        if "-" in title:
+            first_date = title[title.index(" ") + 1 : title.index("-") + 1]
+            end_date = title.replace(first_date, "")
+        return datetime.strptime(end_date, "%b %d, %Y").date()
+    except ValueError:
+        return title
+
+
 def _parse_roster_item(
     board_item: dict[str, Any], voice_part_metadata: dict[str, dict[str, str]]
-) -> dict[str | date, str]:
-    ret: dict[str | date, str] = {"Name": board_item["name"]}
+) -> dict[str | date, str | None]:
+    # report_utils imports monday for the roster board link.
+    from report_utils import MondayConcertState
+
+    name = board_item["name"]
+    if not isinstance(name, str) or not name.strip():
+        raise RuntimeError("Monday.com roster item has invalid name")
+    ret: dict[str | date, str | None] = {"Name": name}
     for column_value in board_item["column_values"]:
-        field = column_value["column"]["title"]
-        try:
-            if "-" in field:
-                first_date = field[field.index(" ") + 1 : field.index("-") + 1]
-                parse_me = field.replace(first_date, "")
-            else:
-                parse_me = field
+        field = _roster_column_key(column_value["column"]["title"])
+        text = column_value["text"]
+        if text is not None and not isinstance(text, str):
+            raise RuntimeError("Monday.com roster item has invalid column text")
+        if isinstance(field, date) and text and text not in MondayConcertState:
+            raise RuntimeError("Monday.com roster item has invalid concert text")
+        # Different date labels can resolve to the same last day of a concert.
+        if field in ret and ret[field] != text and (isinstance(field, date) or field in ("Name", "Email", "Voice Part")):
+            raise RuntimeError("Monday.com roster item has conflicting column values")
+        ret[field] = text
 
-            # might raise
-            cycle_end = datetime.strptime(parse_me, r"%b %d, %Y").date()
-            ret[cycle_end] = column_value["text"]
-        except ValueError:
-            ret[field] = column_value["text"]
-
+    if "Email" not in ret:
+        raise RuntimeError("Monday.com roster item is missing an Email column")
     voice_part = ret["Voice Part"]
-    ret.update(voice_part_metadata[voice_part])  # type: ignore
+    if voice_part is not None:
+        ret.update(voice_part_metadata[voice_part])
     return ret
 
 
-def _parse_roster_query(json_response) -> pandas.DataFrame:
-    voice_part_metadata = _parse_voice_part_column(json_response)
-    items = json_response["data"]["boards"][0]["items_page"]["items"]
+def _board_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    errors = payload.get("errors", [])
+    if not isinstance(errors, list) or errors:
+        raise RuntimeError("Monday.com query returned GraphQL errors")
 
-    roster = []
-    for item in items:
-        roster.append(_parse_roster_item(item, voice_part_metadata))
+    boards = payload["data"]["boards"]
+    if not isinstance(boards, list) or len(boards) != 1:
+        raise RuntimeError("Monday.com query must return exactly one board")
+
+    items = boards[0]["items_page"]["items"]
+    if not isinstance(items, list):
+        raise RuntimeError("Monday.com board items must be a list")
+    return items
+
+
+def _parse_roster_query(json_response) -> pandas.DataFrame:
+    items = _board_items(json_response)
+    columns = json_response["data"]["boards"][0]["columns"]
+    voice_part_metadata = _parse_voice_part_column(columns)
+    roster = [_parse_roster_item(item, voice_part_metadata) for item in items]
+
+    # Check keys before pandas fills omitted entries with NaN. An explicit blank is valid.
+    concerts = {key for row in roster for key in row if isinstance(key, date)}
+    for column in columns:
+        key = _roster_column_key(column["title"])
+        if isinstance(key, date):
+            concerts.add(key)
+    if any(not concerts.issubset(row) for row in roster):
+        raise RuntimeError("Monday.com roster item is missing a concert column")
+
     return pandas.DataFrame.from_records(roster)
 
 
-def _parse_voice_part_column(json_response) -> dict[str, dict[str, str]]:
+def _parse_voice_part_column(columns: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
     """Returns map from voice_part -> {sort_key: X, color: Y, border: Z}"""
-    columns = json_response["data"]["boards"][0]["columns"]
     voice_col = next(c for c in columns if c["title"] == "Voice Part")
     voice_meta = json.loads(voice_col["settings_str"])
     ret: dict[str, dict[str, str]] = defaultdict(dict)
@@ -63,7 +103,9 @@ def _parse_voice_part_column(json_response) -> dict[str, dict[str, str]]:
 
 
 def parse_audition_query(json_response) -> pandas.DataFrame:
-    items = json_response["data"]["boards"][0]["items_page"]["items"]
+    items = _board_items(json_response)
+    if not items:
+        return pandas.DataFrame(columns=["Name", "Group", "EMAIL", "RESULT"])
 
     records = []
     for item in items:
@@ -137,10 +179,7 @@ async def _query_monday(api_key: str, board_id: str, graphql_query: str) -> Any:
     outer_json = {"query": graphql_query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
-    if not response.is_success:
+    if response.status_code != httpx.codes.OK:
         raise RuntimeError(f"Monday.com query failed (HTTP {response.status_code})")
 
-    payload = json.loads(response.text)
-    if payload.get("errors"):
-        raise RuntimeError("Monday.com query returned GraphQL errors")
-    return payload
+    return json.loads(response.text)
