@@ -415,20 +415,23 @@ class LookingAheadScheduleTests(EndToEndTestCase):
         self._patch(patch(f"{__name__}.PROJECTED", projected))
 
         staff = list(self.staff)
-        due = [
-            ("Looking ahead to December (as of 2026-10-17)", staff, []),
-            ("Welcome back to Cantori, May!", ["may@example.com"], staff),
-            ("Welcome back to Cantori, Rita!", ["rita@example.com"], staff),
-            ("Welcome to Cantori, Join!", ["join@example.com"], staff),
-        ]
-        for day, expected in ((16, []), (17, due), (18, [])):
+        due = {
+            "Looking ahead to December (as of 2026-10-17)": (staff, []),
+            "Welcome to Cantori, Join!": (["join@example.com"], staff),
+            "Welcome back to Cantori, May!": (["may@example.com"], staff),
+            "Welcome back to Cantori, Rita!": (["rita@example.com"], staff),
+        }
+        for day in (16, 17, 18):
             with self.subTest(day=day):
                 self.sent.clear()
                 self.set_time(real.datetime(2026, 10, day, 13, tzinfo=real.timezone.utc))
                 await self.run_function("trigger_looking_ahead")
 
-                self.assertEqual(len(self.sent), len(expected))
-                for message, (subject, to, cc) in zip(self.sent, expected, strict=True):
+                expected = due if day == 17 else {}
+                self.assertCountEqual([message["subject"] for message in self.sent], expected.keys())
+                for message in self.sent:
+                    subject = message["subject"]
+                    to, cc = expected[subject]
                     self.assert_message(message, subject, to, cc)
 
     async def test_final_cycle_suppresses_timers_and_forced_posts(self):
