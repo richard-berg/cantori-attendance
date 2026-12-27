@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
@@ -328,13 +329,18 @@ class FunctionRegistrationTests(EndToEndTestCase):
 class MondayResponseTests(EndToEndTestCase):
     now = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
     staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")
+    consistency_staff = staff[:2]
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        self._patch(patch.object(function_app, "ERROR_EMAILS", ("maintainer@example.com",)))
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", self.consistency_staff))
         self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.staff))
         self._patch(patch("looking_ahead_report.WELCOME_CC", self.staff))
 
-    async def _assert_board_failure(self, board_id: str, status: int, marker: str, name: str) -> None:
+    async def _assert_board_failure(
+        self, board_id: str, status: int, marker: str, name: str, mutate: Callable[[dict], None] | None = None
+    ) -> None:
         failure_served = False
 
         def reply(call: Call):
@@ -343,9 +349,11 @@ class MondayResponseTests(EndToEndTestCase):
             if call.json["variables"]["boardId"] != board_id:
                 return payload
             payload["data"]["boards"][0]["name"] = marker
-            if status == 200:
+            if mutate is not None:
+                mutate(payload)
+            elif status == 200:
                 payload["errors"] = [{"message": marker}]
-            else:
+            elif status >= 400:
                 payload["message"] = marker
             response = web.json_response(payload, status=status)
             failure_served = True
@@ -387,6 +395,79 @@ class MondayResponseTests(EndToEndTestCase):
         ]
         for message, (subject, to) in zip(self.sent[1:], welcomes, strict=True):
             self.assert_message(message, subject, [to], staff)
+
+    async def test_empty_auditions_still_report_consistency_issues(self):
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+
+        for count in (1, 2):
+            await self.run_function("trigger_consistency_report")
+            self.assertEqual(len(self.sent), count)
+            report = self.assert_message(
+                self.sent[-1],
+                "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-17 09:00:00 EDT)",
+                list(self.consistency_staff),
+                [],
+            )
+            self.assertEqual(report["Audition status 'Accepted', but not in Roster"], [])
+            self.assertEqual(report["ChoirGenius 'Active', but not in Roster"], ["Mystery Guest"])
+            self.assertEqual(report["On the October roster*, but not 'Active' in CG"], ["Sam Soprano"])
+
+    async def test_empty_auditions_keep_returning_member_welcomes(self):
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+        staff = list(self.staff)
+        returners = [("May", "may@example.com"), ("Rita", "rita@example.com"), ("Join", "join@example.com")]
+
+        for count in (4, 8):
+            await self.run_function("trigger_looking_ahead")
+            self.assertEqual(len(self.sent), count)
+            report, *welcomes = self.sent[-4:]
+            groups = self.assert_message(report, "Looking ahead to December (as of 2026-10-17)", staff, [])
+            self.assertEqual(groups["0 accepted auditionees are on the sidelines this cycle:"], [])
+            self.assertEqual(groups["3 members are returning for December:"], ["May Be", "Rita Returner", "Join Er"])
+            for message, (first, address) in zip(welcomes, returners, strict=True):
+                self.assert_message(message, f"Welcome back to Cantori, {first}!", [address], staff)
+
+    async def _assert_blocked_with_empty_auditions(
+        self, status: int, mutate: Callable[[dict], None] | None = None
+    ) -> None:
+        with patch(f"{__name__}.AUDITIONS", []):
+            for board_id in (monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID):
+                for name in ("consistency_report", "looking_ahead_report", "welcome_emails"):
+                    with self.subTest(board=board_id, status=status, function=name):
+                        await self._assert_board_failure(board_id, status, "synthetic-failure", name, mutate)
+
+    async def test_failed_queries_with_empty_auditions_block_mail(self):
+        for status in (200, 503):
+            await self._assert_blocked_with_empty_auditions(status)
+
+    async def test_partial_content_blocks_mail(self):
+        await self._assert_blocked_with_empty_auditions(206)
+
+    async def test_extra_board_with_candidates_blocks_mail(self):
+        populated = _audition_board()
+
+        def extra_board(payload):
+            payload["data"]["boards"].append(populated)
+
+        await self._assert_blocked_with_empty_auditions(200, extra_board)
+
+    async def test_malformed_errors_block_mail(self):
+        def malformed_errors(payload):
+            payload["errors"] = {}
+
+        await self._assert_blocked_with_empty_auditions(200, malformed_errors)
+
+    async def test_missing_items_block_mail(self):
+        def missing_items(payload):
+            del payload["data"]["boards"][0]["items_page"]["items"]
+
+        await self._assert_blocked_with_empty_auditions(200, missing_items)
+
+    async def test_malformed_items_block_mail(self):
+        def malformed_items(payload):
+            payload["data"]["boards"][0]["items_page"]["items"] = {}
+
+        await self._assert_blocked_with_empty_auditions(200, malformed_items)
 
 
 class LookingAheadScheduleTests(EndToEndTestCase):
