@@ -490,6 +490,31 @@ class LookingAheadScheduleTests(EndToEndTestCase):
         self.assert_sent("Looking ahead to December (as of 2026-10-13)", list(self.staff), [])
         self.assertEqual(len(self.calls_to(GRAPH)), 1)
 
+    async def test_coincident_dates_send_one_report_and_one_welcome_per_eligible_singer(self):
+        # The October 3 rehearsal and October 31 concert put both send dates on October 17.
+        projected = "Forecast\r,Rehearsal,Rehearsal\r,10-03-2026,10-10-2026\rBen Bass,1,1\r"
+        self._patch(patch(f"{__name__}.PROJECTED", projected))
+
+        staff = list(self.staff)
+        due = {
+            "Looking ahead to December (as of 2026-10-17)": (staff, []),
+            "Welcome to Cantori, Join!": (["join@example.com"], staff),
+            "Welcome back to Cantori, May!": (["may@example.com"], staff),
+            "Welcome back to Cantori, Rita!": (["rita@example.com"], staff),
+        }
+        for day in (16, 17, 18):
+            with self.subTest(day=day):
+                self.sent.clear()
+                self.set_time(real.datetime(2026, 10, day, 13, tzinfo=real.timezone.utc))
+                await self.run_function("trigger_looking_ahead")
+
+                expected = due if day == 17 else {}
+                self.assertCountEqual([message["subject"] for message in self.sent], expected.keys())
+                for message in self.sent:
+                    subject = message["subject"]
+                    to, cc = expected[subject]
+                    self.assert_message(message, subject, to, cc)
+
     async def test_final_cycle_suppresses_timers_and_forced_posts(self):
         # Two weeks before March 14, both the report and welcomes would normally be due.
         self.set_time(real.datetime(2027, 2, 28, 13, tzinfo=real.timezone.utc))
