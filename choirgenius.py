@@ -1,4 +1,5 @@
 from collections import defaultdict
+from csv import Error as CSVError
 from csv import reader as csv_reader
 from datetime import date, datetime, timedelta
 from enum import Enum
@@ -80,7 +81,7 @@ class ChoirGenius:
             "attendance_grid_report", date_from, date_to, EventType.REHEARSAL
         )
         df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        return _events_in_range(df, date_from, date_to)
 
     async def get_projected_attendance(
         self, date_from: date, date_to: date, event_type: EventType
@@ -89,7 +90,7 @@ class ChoirGenius:
             "attendance_grid_forecast_report", date_from, date_to, event_type
         )
         df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        return _events_in_range(df, date_from, date_to)
 
     async def _fetch_csv_report(
         self, report: str, date_from: date, date_to: date, event_type: EventType
@@ -103,7 +104,7 @@ class ChoirGenius:
         hidden_fields = {str(i.attrs["name"]): str(i.attrs["value"]) for i in hidden_inputs}
 
         # CG has flip-flopped between closed and half-open date ranges, so always
-        # over-fetch by a day; callers drop anything after date_to.
+        # over-fetch by a day. Callers trim the export to the requested dates.
         range_end = date_to + timedelta(days=1)
 
         data = {
@@ -118,26 +119,52 @@ class ChoirGenius:
         return await self.client.post(report_url, data=data)
 
     def _parse_csv_export(self, csv: str):
-        # first few rows from Drupal are crap -- formatted to look pretty in Excel, not
-        # for machine readability
-        _, titles_row, dates_and_data = csv.split("\r", 2)
-        valid_csv = "Name" + dates_and_data
+        data = StringIO(csv.lstrip("\n"), newline="")
+        try:
+            titles, dates = _validate_export(data)
+        except CSVError:
+            raise ValueError("Malformed ChoirGenius CSV") from None
+
         dtype = defaultdict(lambda: "Float64", Name="str")
-        df = pandas.read_csv(StringIO(valid_csv), sep=",", lineterminator="\r", dtype=dtype)
-        df.columns = df.columns.map(
-            lambda col: datetime.strptime(col, DATE_FORMAT).date() if col[0].isdigit() else col
-        )
-        titles = next(csv_reader([titles_row]))[1:]
+        df = pandas.read_csv(data, names=["Name", *dates], dtype=dtype)
         df.attrs[EVENT_WEIGHTS] = {
             col: RETREAT_WEIGHT if "retreat" in title.lower() else 1
-            for col, title in zip(df.columns[1:], titles)
+            for col, title in zip(dates, titles)
         }
         return df
 
 
-def _drop_events_after(df: pandas.DataFrame, date_to: date) -> pandas.DataFrame:
-    late = [c for c in df.columns if isinstance(c, date) and c > date_to]
-    weights = {d: w for d, w in df.attrs.get(EVENT_WEIGHTS, {}).items() if d <= date_to}
-    df = df.drop(columns=late)
-    df.attrs[EVENT_WEIGHTS] = weights
+def _validate_export(data: StringIO) -> tuple[list[str], list[date]]:
+    """Validate the entire grid and leave the stream at the first singer for pandas."""
+    rows = csv_reader(data, strict=True)
+    next(rows, None)  # Drupal report heading
+    titles = next(rows, [])[1:]
+    headers = next(rows, None)
+    if headers is None or (headers and headers[0]) or len(headers[1:]) < len(titles):
+        raise ValueError("Missing ChoirGenius event date")
+    try:
+        dates = [datetime.strptime(header, DATE_FORMAT).date() for header in headers[1:]]
+    except ValueError:
+        raise ValueError("Invalid ChoirGenius event date") from None
+
+    # pandas pads short rows with nulls, indistinguishable from explicit blank marks.
+    first_singer = data.tell()
+    has_singers = False
+    for row in rows:
+        if not row:
+            continue  # Ignore empty lines, as read_csv does.
+        if len(row) != 1 + len(dates):
+            raise ValueError("Incorrect number of ChoirGenius attendance fields")
+        has_singers = True
+    if dates and not has_singers:
+        raise ValueError("Missing ChoirGenius attendance rows")
+    data.seek(first_singer)
+    return titles, dates
+
+
+def _events_in_range(df: pandas.DataFrame, date_from: date, date_to: date) -> pandas.DataFrame:
+    outside = [d for d in df.columns[1:] if not date_from <= d <= date_to]
+    weights = df.attrs[EVENT_WEIGHTS]
+    df = df.drop(columns=outside)
+    df.attrs[EVENT_WEIGHTS] = {d: w for d, w in weights.items() if d in df.columns}
     return df
