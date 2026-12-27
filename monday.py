@@ -36,9 +36,24 @@ def _parse_roster_item(
     return ret
 
 
+def _board_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    errors = payload.get("errors", [])
+    if not isinstance(errors, list) or errors:
+        raise RuntimeError("Monday.com query returned GraphQL errors")
+
+    boards = payload["data"]["boards"]
+    if not isinstance(boards, list) or len(boards) != 1:
+        raise RuntimeError("Monday.com query must return exactly one board")
+
+    items = boards[0]["items_page"]["items"]
+    if not isinstance(items, list):
+        raise RuntimeError("Monday.com board items must be a list")
+    return items
+
+
 def _parse_roster_query(json_response) -> pandas.DataFrame:
+    items = _board_items(json_response)
     voice_part_metadata = _parse_voice_part_column(json_response)
-    items = json_response["data"]["boards"][0]["items_page"]["items"]
 
     roster = []
     for item in items:
@@ -62,17 +77,8 @@ def _parse_voice_part_column(json_response) -> dict[str, dict[str, str]]:
     return ret
 
 
-def _raise_for_graphql_errors(payload: dict[str, Any]) -> None:
-    errors = payload.get("errors", [])
-    if not isinstance(errors, list) or errors:
-        raise RuntimeError("Monday.com query returned GraphQL errors")
-
-
 def parse_audition_query(json_response) -> pandas.DataFrame:
-    _raise_for_graphql_errors(json_response)
-    items = json_response["data"]["boards"][0]["items_page"]["items"]
-    if not isinstance(items, list):
-        raise TypeError("Monday.com audition items must be a list")
+    items = _board_items(json_response)
     if not items:
         return pandas.DataFrame(columns=["Name", "Group", "EMAIL", "RESULT"])
 
@@ -148,9 +154,7 @@ async def _query_monday(api_key: str, board_id: str, graphql_query: str) -> Any:
     outer_json = {"query": graphql_query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
-    if not response.is_success:
+    if response.status_code != httpx.codes.OK:
         raise RuntimeError(f"Monday.com query failed (HTTP {response.status_code})")
 
-    payload = json.loads(response.text)
-    _raise_for_graphql_errors(payload)
-    return payload
+    return json.loads(response.text)
