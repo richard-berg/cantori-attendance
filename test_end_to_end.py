@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
@@ -330,13 +331,18 @@ class FunctionRegistrationTests(EndToEndTestCase):
 class MondayResponseTests(EndToEndTestCase):
     now = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
     staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")
+    consistency_staff = staff[:2]
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        self._patch(patch.object(function_app, "ERROR_EMAILS", ("maintainer@example.com",)))
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", self.consistency_staff))
         self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.staff))
         self._patch(patch("looking_ahead_report.WELCOME_CC", self.staff))
 
-    async def _assert_board_failure(self, board_id: str, status: int, marker: str, name: str) -> None:
+    async def _assert_board_failure(
+        self, board_id: str, status: int, marker: str, name: str, mutate: Callable[[dict], None] | None = None
+    ) -> None:
         failure_served = False
 
         def reply(call: Call):
@@ -345,30 +351,36 @@ class MondayResponseTests(EndToEndTestCase):
             if call.json["variables"]["boardId"] != board_id:
                 return payload
             payload["data"]["boards"][0]["name"] = marker
-            if status == 200:
+            if mutate is not None:
+                mutate(payload)
+            elif status == 200:
                 payload["errors"] = [{"message": marker}]
-            else:
+            elif status >= 400:
                 payload["message"] = marker
             response = web.json_response(payload, status=status)
             failure_served = True
             return response
 
         self.route("POST", "api.monday.com/v2", reply)
-        req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+        kwargs = {}
+        if name.startswith("post_"):
+            route = name.removeprefix("post_")
+            kwargs["req"] = func.HttpRequest("POST", f"https://localhost/api/{route}", body=b"")
         with self.assertLogs(level="DEBUG") as logs:
             # Allow the application to reject the response without logging anything.
             logging.debug("Testing %s with a failed Monday query", name)
             with self.assertRaises(Exception) as failure:
-                await self.run_function(f"post_{name}", req=req)
+                await self.run_function(name, **kwargs)
         self.assertTrue(failure_served, "The function failed before reaching the injected board response")
         self.assertNotIn(marker, str(failure.exception))
         self.assertFalse(any(marker in line for line in logs.output), "Monday payload logged")
         self.assertEqual(len(self.calls_to(GRAPH)), 0)
+        self.assertEqual(self.sent, [])
 
     async def test_failed_queries_block_reports_and_welcomes(self):
         for board_id in (monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID):
             for status, marker in ((200, "synthetic-graphql-detail-8b21"), (503, "synthetic-http-detail-32c0")):
-                for name in ("looking_ahead_report", "welcome_emails"):
+                for name in ("post_looking_ahead_report", "post_welcome_emails"):
                     with self.subTest(board=board_id, status=status, function=name):
                         await self._assert_board_failure(board_id, status, marker, name)
 
@@ -389,6 +401,157 @@ class MondayResponseTests(EndToEndTestCase):
         ]
         for message, (subject, to) in zip(self.sent[1:], welcomes, strict=True):
             self.assert_message(message, subject, [to], staff)
+
+    async def test_empty_auditions_still_report_consistency_issues(self):
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+
+        for count in (1, 2):
+            await self.run_function("trigger_consistency_report")
+            self.assertEqual(len(self.sent), count)
+            report = self.assert_message(
+                self.sent[-1],
+                "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-17 09:00:00 EDT)",
+                list(self.consistency_staff),
+                [],
+            )
+            self.assertEqual(report["Audition status 'Accepted', but not in Roster"], [])
+            self.assertEqual(report["ChoirGenius 'Active', but not in Roster"], ["Mystery Guest"])
+            self.assertEqual(report["On the October roster*, but not 'Active' in CG"], ["Sam Soprano"])
+
+    async def test_empty_auditions_keep_returning_member_welcomes(self):
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+        staff = list(self.staff)
+        returners = [("May", "may@example.com"), ("Rita", "rita@example.com"), ("Join", "join@example.com")]
+
+        for count in (4, 8):
+            await self.run_function("trigger_looking_ahead")
+            self.assertEqual(len(self.sent), count)
+            report, *welcomes = self.sent[-4:]
+            groups = self.assert_message(report, "Looking ahead to December (as of 2026-10-17)", staff, [])
+            self.assertEqual(groups["0 accepted auditionees are on the sidelines this cycle:"], [])
+            self.assertEqual(groups["3 members are returning for December:"], ["May Be", "Rita Returner", "Join Er"])
+            for message, (first, address) in zip(welcomes, returners, strict=True):
+                self.assert_message(message, f"Welcome back to Cantori, {first}!", [address], staff)
+
+    async def test_missing_current_concert_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        continuing = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
+        values = continuing["column_values"]
+        values.remove(next(value for value in values if value["column"]["title"] == CYCLES[0]))
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_concert_missing_from_all_items_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        board["columns"].append({"title": CYCLES[0], "settings_str": "{}"})
+        for item in board["items_page"]["items"]:
+            values = item["column_values"]
+            values.remove(next(value for value in values if value["column"]["title"] == CYCLES[0]))
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_missing_email_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        returning = next(item for item in board["items_page"]["items"] if item["name"] == "May Be")
+        values = returning["column_values"]
+        values.remove(next(value for value in values if value["column"]["title"] == "Email"))
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_invalid_name_with_empty_auditions_blocks_mail(self):
+        for name in ("", "   ", False, None):
+            with self.subTest(name=name):
+                board = _roster_board()
+                returning = next(item for item in board["items_page"]["items"] if item["name"] == "May Be")
+                returning["name"] = name
+                await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_malformed_voice_part_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        singer = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
+        voice = next(v for v in singer["column_values"] if v["column"]["title"] == "Voice Part")
+        voice["text"] = False
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_conflicting_concert_keys_with_empty_auditions_block_mail(self):
+        board = _roster_board()
+        singer = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
+        singer["column_values"].append({"column": {"title": "Oct 31, 2026"}, "text": ""})
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_invalid_email_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        returning = next(item for item in board["items_page"]["items"] if item["name"] == "May Be")
+        email = next(value for value in returning["column_values"] if value["column"]["title"] == "Email")
+        email["text"] = False
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_boolean_current_concert_with_empty_auditions_blocks_mail(self):
+        await self._assert_invalid_current_concert_blocks_mail(False)
+
+    async def test_malformed_current_concert_with_empty_auditions_blocks_mail(self):
+        for invalid in ("Yes ", "yes", " ", "Unknown", 0, [], {}):
+            with self.subTest(invalid=invalid):
+                await self._assert_invalid_current_concert_blocks_mail(invalid)
+
+    async def _assert_invalid_current_concert_blocks_mail(self, invalid: object) -> None:
+        board = _roster_board()
+        continuing = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
+        values = {value["column"]["title"]: value for value in continuing["column_values"]}
+        self.assertEqual(values[CYCLES[1]]["text"], "Yes")
+        values[CYCLES[0]]["text"] = invalid
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def _assert_invalid_roster_blocks_mail(self, board: dict) -> None:
+        def invalid_roster(payload):
+            payload["data"]["boards"][0].update(board)
+
+        with patch(f"{__name__}.AUDITIONS", []):
+            for invocation in range(2):
+                for name in ("trigger_looking_ahead", "post_welcome_emails", "trigger_consistency_report"):
+                    with self.subTest(invocation=invocation, function=name):
+                        await self._assert_board_failure(
+                            monday.ROSTER_BOARD_ID, 200, "synthetic-invalid-roster", name, invalid_roster
+                        )
+
+    async def _assert_blocked_with_empty_auditions(
+        self, status: int, mutate: Callable[[dict], None] | None = None
+    ) -> None:
+        with patch(f"{__name__}.AUDITIONS", []):
+            for board_id in (monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID):
+                for name in ("post_consistency_report", "post_looking_ahead_report", "post_welcome_emails"):
+                    with self.subTest(board=board_id, status=status, function=name):
+                        await self._assert_board_failure(board_id, status, "synthetic-failure", name, mutate)
+
+    async def test_failed_queries_with_empty_auditions_block_mail(self):
+        for status in (200, 503):
+            await self._assert_blocked_with_empty_auditions(status)
+
+    async def test_partial_content_blocks_mail(self):
+        await self._assert_blocked_with_empty_auditions(206)
+
+    async def test_extra_board_with_candidates_blocks_mail(self):
+        populated = _audition_board()
+
+        def extra_board(payload):
+            payload["data"]["boards"].append(populated)
+
+        await self._assert_blocked_with_empty_auditions(200, extra_board)
+
+    async def test_malformed_errors_block_mail(self):
+        def malformed_errors(payload):
+            payload["errors"] = {}
+
+        await self._assert_blocked_with_empty_auditions(200, malformed_errors)
+
+    async def test_missing_items_block_mail(self):
+        def missing_items(payload):
+            del payload["data"]["boards"][0]["items_page"]["items"]
+
+        await self._assert_blocked_with_empty_auditions(200, missing_items)
+
+    async def test_malformed_items_block_mail(self):
+        def malformed_items(payload):
+            payload["data"]["boards"][0]["items_page"]["items"] = {}
+
+        await self._assert_blocked_with_empty_auditions(200, malformed_items)
 
 
 class LookingAheadScheduleTests(EndToEndTestCase):
@@ -553,6 +716,27 @@ class ReportTests(EndToEndTestCase):
             },
         )
 
+    async def test_truncated_attendance_row_stops_scheduled_reports(self):
+        recipients = ("attendance@example.com", "maintainer@example.com", "sectionleaders@example.com")
+        self._patch(patch("attendance_report.ATTENDANCE_EMAILS", recipients))
+        self._patch(patch.object(function_app, "ERROR_EMAILS", ("maintainer@example.com",)))
+        # June is outside the cycle. Only the second singer's October field is missing.
+        actual = "Attendance\r,Rehearsal,Rehearsal\r,06-30-2026,10-08-2026\rBen Bass,1,1\rTess Tenor,1"
+        projected = "Forecast\r,Rehearsal\r,10-08-2026\rBen Bass,1\rTess Tenor,1\r"
+        with patch.multiple(__name__, ROSTER=ROSTER[:2], PROJECTED=projected):
+            with patch(f"{__name__}.ACTUAL", actual + "\r"):
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        await self.run_function("trigger_attendance_report")
+                    self.assertEqual(self.sent, [])
+                    self.assertEqual(len(self.calls_to(GRAPH)), 0)
+
+            with patch(f"{__name__}.ACTUAL", actual + ",\r"):
+                await self.run_function("trigger_attendance_report")
+            report = self.assert_sent("Attendance Report for 2026-10-08", list(recipients), [])
+            self.assertIn("This Cycle (2026-10-08 to 2026-10-31)", report)
+            self.assertEqual(report["Absence details:"], ["Tess Tenor AWOL?"])
+
     async def test_projected_attendance_report(self):
         self.set_time(real.datetime(2026, 10, 15, 18, 0, tzinfo=real.timezone.utc))
         await self.run_function("trigger_projected_attendance_report")
@@ -684,11 +868,11 @@ class ReportTests(EndToEndTestCase):
                             {"Voice part mismatch": ["Monday ChoirGenius", "Ben Bass Bass 2 Tenor 1"]},
                         )
 
-    async def test_clean_consistency_report_only_sends_on_post(self):
+    def _set_consistency_fixture(self, concert_dates: str, ben_status: str = "Yes"):
         recipients = ("attendance@example.com", "maintainer@example.com")
         self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
         roster = [
-            ("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes"),
+            ("Ben Bass", "Bass 2", ben_status, "Yes", "Yes", "Yes"),
             ("Tess Tenor", "Tenor 1", "Partial", "Yes", "Yes", "Yes"),
         ]
         self._patch(
@@ -698,13 +882,16 @@ class ReportTests(EndToEndTestCase):
                 AUDITIONS=[(name, "2026-27", "Accepted") for name, *_ in roster],
                 ACTIVE=[(name, _email(name), part) for name, part, *_ in roster],
                 CONCERTS=(
-                    "Forecast\r,Concert,Concert\r,10-30-2026,10-31-2026\r"
+                    f"Forecast\r,Concert,Concert\r,{concert_dates}\r"
                     "Ben Bass,1,1\r"
                     "Tess Tenor,1,0\r"
                 ),
             )
         )
 
+        return recipients
+
+    async def _assert_clean_consistency_report(self, recipients):
         for _ in range(2):
             await self.run_function("trigger_consistency_report")
             self.assertEqual(self.sent, [])
@@ -718,9 +905,26 @@ class ReportTests(EndToEndTestCase):
             list(recipients),
             [],
         )
+        self.assertIn("Concert Attendance Issues", report)
         self.assertIn("Email address mismatch", report)
         self.assertIn("Voice part mismatch", report)
         self.assertFalse(any(report.values()), report)
+
+    async def test_clean_consistency_report_only_sends_on_post(self):
+        recipients = self._set_consistency_fixture("10-30-2026,10-31-2026")
+        await self._assert_clean_consistency_report(recipients)
+
+    async def test_pre_cycle_concerts_do_not_trigger_consistency_warnings(self):
+        recipients = self._set_consistency_fixture("06-29-2026,06-30-2026", ben_status="Maybe")
+        await self._assert_clean_consistency_report(recipients)
+
+    async def test_missing_concert_date_stops_scheduled_consistency_report(self):
+        self._set_consistency_fixture(",10-31-2026")
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                await self.run_function("trigger_consistency_report")
+            self.assertEqual(self.sent, [])
+            self.assertEqual(len(self.calls_to(GRAPH)), 0)
 
     async def test_member_nags(self):
         await self.run_function("trigger_member_nags")

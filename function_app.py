@@ -10,7 +10,7 @@ import yarl
 from azure.identity.aio import DefaultAzureCredential
 from azure.keyvault.secrets.aio import SecretClient
 
-from choirgenius import ChoirGenius, EventType
+from choirgenius import ChoirGenius, EventType, MissingAttendanceRows
 from graph_email import send_email
 from member_nags import generate_member_nags
 from monday import get_monday_auditions, get_monday_roster
@@ -94,10 +94,13 @@ async def build_attendance_report() -> Tuple[Optional[Email], bool]:
         rehearsals_to = current_nyc_date
 
     async with await _get_choirgenius() as cg:
-        actual_attendance, projected_attendance = await gather(
-            cg.get_rehearsal_attendance(cycle_from, rehearsals_to),
-            cg.get_projected_attendance(cycle_from, cycle_to, EventType.REHEARSAL),
-        )
+        try:
+            actual_attendance, projected_attendance = await gather(
+                cg.get_rehearsal_attendance(cycle_from, rehearsals_to),
+                cg.get_projected_attendance(cycle_from, cycle_to, EventType.REHEARSAL),
+            )
+        except MissingAttendanceRows:
+            return None, False
 
     return generate_attendance_report(
         actual_attendance, projected_attendance, roster, current_nyc_date, cycle_from, cycle_to
@@ -223,9 +226,12 @@ async def build_member_nags() -> Iterable[Email]:
     cycle_from, cycle_to = _determine_concert_cycle(roster, current_nyc_date)
 
     async with await _get_choirgenius() as cg:
-        projected_attendance = await cg.get_projected_attendance(
-            current_nyc_date, cycle_to, EventType.REHEARSAL
-        )
+        try:
+            projected_attendance = await cg.get_projected_attendance(
+                current_nyc_date, cycle_to, EventType.REHEARSAL
+            )
+        except MissingAttendanceRows:
+            return []
 
     return generate_member_nags(projected_attendance, roster, cycle_to, since=current_nyc_date)
 

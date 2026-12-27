@@ -16,6 +16,10 @@ from bs4 import BeautifulSoup
 from typing_extensions import Self
 
 
+class MissingAttendanceRows(ValueError):
+    """An event grid without singers cannot establish anyone's attendance."""
+
+
 class EventType(Enum):
     REHEARSAL = "49"
     CONCERT = "50"
@@ -158,7 +162,7 @@ class ChoirGenius:
         )
         _check_report_response(response)
         df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        return _events_in_range(df, date_from, date_to)
 
     async def get_projected_attendance(
         self, date_from: date, date_to: date, event_type: EventType
@@ -168,7 +172,7 @@ class ChoirGenius:
         )
         _check_report_response(response)
         df = self._parse_csv_export(response.text)
-        return _drop_events_after(df, date_to)
+        return _events_in_range(df, date_from, date_to)
 
     async def _fetch_csv_report(
         self, report: str, date_from: date, date_to: date, event_type: EventType
@@ -201,21 +205,24 @@ class ChoirGenius:
         # Drupal supplies a heading, event titles and dates before the member rows.
         # Reject short records before pandas can pad them with apparent blanks.
         try:
-            rows = csv_reader(StringIO(csv, newline=""), strict=True)
-            heading, titles, header, *records = (row for row in rows if row)
+            rows = csv_reader(StringIO(csv.lstrip("\r\n"), newline=""), strict=True)
+            heading, titles, header = next(rows), next(rows), next(rows)
+            records = [row for row in rows if row]
             dates = [datetime.strptime(field, DATE_FORMAT).date() for field in header[1:]]
-            if header[0] or len(set(dates)) != len(dates):
+            if (header and header[0]) or len(set(dates)) != len(dates):
                 raise ValueError
             if len(heading) not in (1, len(header)) or len(titles) not in (1, len(header)):
                 raise ValueError
             if any(not title.strip() for title in titles[1:]):
                 raise ValueError
-            if any(len(row) != len(header) or not row[0].strip() for row in records):
+            if any(len(row) != len(dates) + 1 or not row[0].strip() for row in records):
                 raise ValueError
             marks = [[_parse_mark(token) for token in row[1:]] for row in records]
-        except (CSVError, ValueError, InvalidOperation):
+        except (CSVError, ValueError, InvalidOperation, StopIteration):
             raise ValueError("Malformed ChoirGenius attendance export") from None
 
+        if dates and not records:
+            raise MissingAttendanceRows("Missing ChoirGenius attendance rows")
         df = pandas.DataFrame(marks, columns=dates, dtype="Float64")
         df.insert(0, "Name", pandas.Series([row[0] for row in records], dtype="str"))
         # Keep the full grid for concert exports. An explicit cancellation also
@@ -235,12 +242,10 @@ class ChoirGenius:
         return df
 
 
-def _drop_events_after(df: pandas.DataFrame, date_to: date) -> pandas.DataFrame:
-    late = [c for c in df.columns if isinstance(c, date) and c > date_to]
-    weights = {d: w for d, w in df.attrs.get(EVENT_WEIGHTS, {}).items() if d <= date_to}
-    df = df.drop(columns=late)
-    df.attrs[EVENT_WEIGHTS] = weights
+def _events_in_range(df: pandas.DataFrame, date_from: date, date_to: date) -> pandas.DataFrame:
+    outside = [d for d in df.columns[1:] if not date_from <= d <= date_to]
+    df = df.drop(columns=outside)
+    df.attrs[EVENT_WEIGHTS] = {d: w for d, w in df.attrs[EVENT_WEIGHTS].items() if d in df.columns}
     for key in (REHEARSAL_DATES, CANCELLED_DATES):
-        if key in df.attrs:
-            df.attrs[key] = df.attrs[key].difference(late)
+        df.attrs[key] = df.attrs[key].difference(outside)
     return df
