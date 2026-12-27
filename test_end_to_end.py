@@ -894,6 +894,14 @@ class TimerRedirectTests(EndToEndTestCase):
     whitespace = " \t "
     maintainer = "maintainer@example.com"
     attendance_to = ("attendance@example.com", maintainer, "sectionleaders@example.com")
+    attendance_staff = ("attendance@example.com", maintainer)
+    projected_send = real.datetime(2026, 10, 15, 18, 0, tzinfo=real.timezone.utc)
+    consistency_subject = "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-08 22:00:00 EDT)"
+    reminder_send = real.datetime(2026, 10, 13, 13, 30, tzinfo=real.timezone.utc)
+    reminders = {
+        "Tess, please mark your Cantori attendance": "tess@example.com",
+        "Sam, please mark your Cantori attendance": "sam@example.com",
+    }
     looking_ahead_to = ("attendance@example.com", maintainer, "coordinator@example.com")
     final_send = real.datetime(2026, 10, 17, 13, 0, tzinfo=real.timezone.utc)
     after_season = real.datetime(2027, 5, 1, 2, 0, tzinfo=real.timezone.utc)
@@ -907,6 +915,9 @@ class TimerRedirectTests(EndToEndTestCase):
         await super().asyncSetUp()
         # Use synthetic staff addresses in both the Graph payloads and redirect annotations.
         self._patch(patch("attendance_report.ATTENDANCE_EMAILS", self.attendance_to))
+        self._patch(patch("projected_report.ATTENDANCE_EMAILS", self.attendance_to))
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", self.attendance_staff))
+        self._patch(patch("member_nags.MEMBER_NAG_CC", self.attendance_staff))
         self._patch(patch("looking_ahead_report.LOOKING_AHEAD_EMAILS", self.looking_ahead_to))
         self._patch(patch("looking_ahead_report.WELCOME_CC", self.looking_ahead_to))
         self._patch(patch.object(function_app, "ERROR_EMAILS", (self.maintainer,)))
@@ -920,6 +931,50 @@ class TimerRedirectTests(EndToEndTestCase):
         self.redirect_emails_to(self.whitespace)
         await self.run_function("trigger_attendance_report")
         self.assert_sent("Attendance Report for 2026-10-08", list(self.attendance_to))
+
+    async def test_redirect_due_projected_attendance_timer(self):
+        self.redirect_emails_to(self.redirect)
+        self.set_time(self.projected_send)
+        await self.run_function("trigger_projected_attendance_report")
+        self.assert_sent(f"[To: {', '.join(self.attendance_to)}] Projected attendance for 2026-10-15", [self.redirect])
+
+    async def test_whitespace_redirect_due_projected_attendance_timer(self):
+        self.redirect_emails_to(self.whitespace)
+        self.set_time(self.projected_send)
+        await self.run_function("trigger_projected_attendance_report")
+        self.assert_sent("Projected attendance for 2026-10-15", list(self.attendance_to))
+
+    async def test_redirect_consistency_timer(self):
+        self.redirect_emails_to(self.redirect)
+        await self.run_function("trigger_consistency_report")
+        self.assert_sent(f"[To: {', '.join(self.attendance_staff)}] {self.consistency_subject}", [self.redirect])
+
+    async def test_whitespace_redirect_consistency_timer(self):
+        self.redirect_emails_to(self.whitespace)
+        await self.run_function("trigger_consistency_report")
+        self.assert_sent(self.consistency_subject, list(self.attendance_staff))
+
+    def assert_reminders(self, to_by_subject: dict[str, str], cc: list[str]) -> None:
+        self.assertCountEqual([message["subject"] for message in self.sent], to_by_subject.keys())
+        for message in self.sent:
+            subject = message["subject"]
+            self.assert_message(message, subject, [to_by_subject[subject]], cc)
+
+    async def test_redirect_member_nags_timer(self):
+        self.redirect_emails_to(self.redirect)
+        self.set_time(self.reminder_send)
+        await self.run_function("trigger_member_nags")
+
+        staff = ", ".join(self.attendance_staff)
+        expected = {f"[To: {to}; Cc: {staff}] {subject}": self.redirect for subject, to in self.reminders.items()}
+        self.assert_reminders(expected, [])
+
+    async def test_whitespace_redirect_member_nags_timer(self):
+        self.redirect_emails_to(self.whitespace)
+        self.set_time(self.reminder_send)
+        await self.run_function("trigger_member_nags")
+
+        self.assert_reminders(self.reminders, list(self.attendance_staff))
 
     async def test_redirect_final_looking_ahead_timer(self):
         self.redirect_emails_to(self.redirect)
