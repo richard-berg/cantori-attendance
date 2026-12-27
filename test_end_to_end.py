@@ -1370,6 +1370,21 @@ class ActualAttendanceTests(AttendanceEvidenceCase):
         with patch(__name__ + ".ACTUAL", ACTUAL.replace(",Rehearsal,", ",Meeting,")):
             await self.assert_no_report()
 
+    async def test_earlier_forecast_cancellation_overrides_only_that_date(self):
+        forecast = PROJECTED.replace(",Rehearsal,", ",No Thursday Rehearsal,", 1)
+        with patch(__name__ + ".PROJECTED", forecast):
+            await self.run_function("trigger_attendance_report")
+        report = self.assert_report("2026-10-08")
+        self.assertEqual(report["Absence details:"], ["Sam Soprano AWOL?", "Zoë Alto Marked 3rd"])
+        self.assertEqual(report["At risk (3+ projected absences):"][-1], "Zoë Alto 4 3 0")
+
+    async def test_duplicate_roster_name_does_not_imply_missing_singer(self):
+        with patch(__name__ + ".ROSTER", [*ROSTER, ROSTER[0]]):
+            await self.run_function("trigger_attendance_report")
+        report = self.assert_report("2026-10-08")
+        section = "Have attended rehearsal(s) this cycle, yet aren't on the current concert roster:"
+        self.assertNotIn("Ben Bass", " ".join(report.get(section, [])))
+
     async def test_negated_retreat_does_not_increase_absence_totals(self):
         actual = ACTUAL.replace("Fall Retreat, Day 1", "No Fall Retreat")
         with patch(__name__ + ".ACTUAL", actual):

@@ -90,6 +90,13 @@ def generate_attendance_report(
     ]
     past_rehearsals = rehearsal_dates(actual_attendance, cycle_from, min(current_nyc_date, cycle_to))
     projected_dates = rehearsal_dates(projected_attendance, cycle_from, cycle_to)
+    # Either export can explicitly cancel an event. Discard only those dates,
+    # before deciding which rehearsal is the latest one with evidence.
+    cancelled = actual_attendance.attrs.get(CANCELLED_DATES, set()) | projected_attendance.attrs.get(
+        CANCELLED_DATES, set()
+    )
+    past_rehearsals = [d for d in past_rehearsals if d not in cancelled]
+    projected_dates = [d for d in projected_dates if d not in cancelled]
     if not past_rehearsals or not projected_dates or not has_rows(roster, *roster_columns):
         return None, False
 
@@ -97,9 +104,6 @@ def generate_attendance_report(
     most_recent_rehearsal = max(past_rehearsals)
     actual_weights = actual_attendance.attrs.get(EVENT_WEIGHTS, {})
     projected_weights = projected_attendance.attrs.get(EVENT_WEIGHTS, {})
-    # Only an explicit cancellation can explain an extra historical forecast date.
-    cancelled = actual_attendance.attrs.get(CANCELLED_DATES, set())
-    projected_dates = [d for d in projected_dates if d not in cancelled]
     if set(past_rehearsals) != {d for d in projected_dates if d <= most_recent_rehearsal}:
         return None, False
     # Older in-memory forecasts omit weights. When supplied, they must agree
@@ -161,7 +165,8 @@ def generate_attendance_report(
     singing_this_cycle = join[f"{cycle_to}_roster"].isin(SINGING_STATES)
     maybe_this_cycle = join[f"{cycle_to}_roster"].isin(MAYBE_STATES)
 
-    attended_at_least_one = join.Attended > 0
+    ambiguous = roster.loc[roster["Name"].duplicated(keep=False), "Name"]
+    attended_at_least_one = (join.Attended > 0) & ~join.Name.isin(ambiguous)
 
     active_emails = join["Chorus Emails"] == "Yes"
 
