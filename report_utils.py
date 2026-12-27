@@ -257,7 +257,7 @@ def _table(
                     font-weight: {weight};
                 """
 
-            cells += f'\n<td style="{cell_style}">{cell_value}</td>'
+            cells += f'\n<td style="{escape(cell_style)}">{cell_value}</td>'
 
         rows.append(f'<tr style="{row_style}">{cells}</tr>')
 

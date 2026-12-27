@@ -18,6 +18,8 @@ from report_utils import (
     format_subtotals_table,
 )
 
+SPECIAL_COLOR = """blue" data-extra="test"><i>'red' & green &amp;</i>"""
+
 
 class SingerNameTests(TestCase):
     name = """Alex & "Sam" <i>O'Neil</i> &amp; Co"""
@@ -48,6 +50,19 @@ class SingerNameTests(TestCase):
         self.assertIn("background-color: blue;", name["style"])
         self.assertIn("font-weight: normal;", name["style"])
         self.assertEqual(len(soup.select("thead br")), 2)
+        self.assertEqual(projected.b.get_text(), "4")
+        self.assertIn("background-color: #FDFD96;", projected.b["style"])
+        self.assertEqual([cell.get_text(strip=True) for cell in (actual, late)], ["3", "1"])
+
+    def test_absence_table_keeps_section_color_inside_style(self):
+        singers = self.singers.assign(
+            color=SPECIAL_COLOR, sort_key=1, Absences_total=4, Absences_actual=3, Partials=1
+        )
+        soup = BeautifulSoup(format_absence_totals(singers), "html.parser")
+        name, projected, actual, late = soup.select("tbody td")
+        self.assertEqual(set(name.attrs), {"style"})
+        self.assertIn(f"background-color: {SPECIAL_COLOR};", name["style"])
+        self.assert_singer_link(name)
         self.assertEqual(projected.b.get_text(), "4")
         self.assertIn("background-color: #FDFD96;", projected.b["style"])
         self.assertEqual([cell.get_text(strip=True) for cell in (actual, late)], ["3", "1"])
@@ -111,6 +126,20 @@ class ReportTableTests(TestCase):
         self.assertEqual(count.get_text(), "1")
         self.assertEqual(soup.select_one("tfoot td").get_text(), "1")
         self.assertEqual(len(soup.select("thead th br")), 1)
+
+    def test_subtotal_keeps_section_color_inside_style(self):
+        singers = pandas.DataFrame(
+            {"Voice Part": [self.voice_part] * 2, "sort_key": 1, "color": SPECIAL_COLOR}
+        )
+        indicators = {"Present": pandas.Series([True, True])}
+
+        soup = BeautifulSoup(format_subtotals_table(singers, indicators), "html.parser")
+        label, count = soup.select("tbody td")
+        self.assertEqual(set(label.attrs), {"style"})
+        self.assertIn(f"background-color: {SPECIAL_COLOR};", label["style"])
+        self.assert_literal_cell(label, self.voice_part)
+        self.assertEqual(count.get_text(), "2")
+        self.assertEqual(soup.select_one("tfoot td").get_text(), "2")
 
 
 class ReportFooterTests(TestCase):
