@@ -54,6 +54,14 @@ class RosterQueryTests(TestCase):
         with self.assertRaises(Exception):
             _parse_roster_query(self.response)
 
+    def test_non_string_email_is_rejected(self):
+        self.values.append({"column": self.concert, "text": "Yes"})
+        for invalid in (False, 0, [], {}):
+            with self.subTest(invalid=invalid):
+                self.email["text"] = invalid
+                with self.assertRaisesRegex(RuntimeError, "invalid Email text"):
+                    _parse_roster_query(self.response)
+
     def test_explicit_blank_emails_are_valid(self):
         self.values.append({"column": self.concert, "text": "Yes"})
         for blank in ("", None):

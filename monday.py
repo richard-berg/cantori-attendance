@@ -34,6 +34,8 @@ def _parse_roster_item(
     for column_value in board_item["column_values"]:
         field = _roster_column_key(column_value["column"]["title"])
         text = column_value["text"]
+        if field == "Email" and text is not None and not isinstance(text, str):
+            raise RuntimeError("Monday.com roster item has invalid Email text")
         if isinstance(field, date) and text is not None:
             if not isinstance(text, str) or (text != "" and text not in MondayConcertState):
                 raise RuntimeError("Monday.com roster item has invalid concert text")

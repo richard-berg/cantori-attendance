@@ -453,6 +453,13 @@ class MondayResponseTests(EndToEndTestCase):
         values.remove(next(value for value in values if value["column"]["title"] == "Email"))
         await self._assert_invalid_roster_blocks_mail(board)
 
+    async def test_invalid_email_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        returning = next(item for item in board["items_page"]["items"] if item["name"] == "May Be")
+        email = next(value for value in returning["column_values"] if value["column"]["title"] == "Email")
+        email["text"] = False
+        await self._assert_invalid_roster_blocks_mail(board)
+
     async def test_boolean_current_concert_with_empty_auditions_blocks_mail(self):
         await self._assert_invalid_current_concert_blocks_mail(False)
 
