@@ -1346,6 +1346,12 @@ class ActualAttendanceTests(AttendanceEvidenceCase):
                 for warning in ("AWOL", "2nd absence"):
                     self.assertNotIn(warning, self.sent[0]["body"]["content"])
 
+    async def test_explicitly_not_cancelled_still_counts(self):
+        actual = ACTUAL.replace(",Rehearsal\r", ",Rehearsal (NOT CANCELLED)\r")
+        with patch(__name__ + ".ACTUAL", actual):
+            await self.run_function("trigger_attendance_report")
+        self.assert_report("2026-10-08")
+
     async def test_cancelled_actual_does_not_reappear_in_projected_risk(self):
         actual = ACTUAL.replace(",Rehearsal\r", ",Rehearsal (canceled)\r")
         with patch(__name__ + ".ACTUAL", actual):
@@ -1355,7 +1361,7 @@ class ActualAttendanceTests(AttendanceEvidenceCase):
         self.assertEqual(report["At risk (3+ projected absences):"][-1], "Zoë Alto 3 2 0")
 
     async def test_earlier_cancellation_overrides_stale_forecast_only_for_that_date(self):
-        for title in ("Rehearsal (Cancelled)", "No Thursday Rehearsal"):
+        for title in ("Rehearsal (Cancelled)", "No Thursday Rehearsal", "No 7:30 PM Rehearsal"):
             actual = ACTUAL.replace(",Rehearsal,", f",{title},")
             with self.subTest(title=title), patch(__name__ + ".ACTUAL", actual):
                 self.sent.clear()

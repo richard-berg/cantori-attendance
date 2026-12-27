@@ -100,9 +100,12 @@ def _parse_mark(token: str) -> float | None:
 
 
 def _is_cancelled(title: str) -> bool:
+    marker = r"cancel(?:led|ed|lation)?\b"
+    # Preserve any separate positive cancellation elsewhere in the same title.
+    remaining = re.sub(r"\b(?:not|never|no)\s+" + marker, "", title, flags=re.I)
     return re.search(
-        r"\b(?:cancel(?:led|ed|lation)?|no\s+(?:[\w-]+\s+)*(?:rehearsal|retreat)s?)\b",
-        title,
+        r"\b" + marker + r"|\bno\s+(?:[\w-]+(?::\d{2})?\s+)*(?:rehearsal|retreat)s?\b",
+        remaining,
         re.I,
     ) is not None
 
