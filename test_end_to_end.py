@@ -551,6 +551,27 @@ class ReportTests(EndToEndTestCase):
             },
         )
 
+    async def test_truncated_attendance_row_stops_scheduled_reports(self):
+        recipients = ("attendance@example.com", "maintainer@example.com", "sectionleaders@example.com")
+        self._patch(patch("attendance_report.ATTENDANCE_EMAILS", recipients))
+        self._patch(patch.object(function_app, "ERROR_EMAILS", ("maintainer@example.com",)))
+        # June is outside the cycle. Only the second singer's October field is missing.
+        actual = "Attendance\r,Rehearsal,Rehearsal\r,06-30-2026,10-08-2026\rBen Bass,1,1\rTess Tenor,1"
+        projected = "Forecast\r,Rehearsal\r,10-08-2026\rBen Bass,1\rTess Tenor,1\r"
+        with patch.multiple(__name__, ROSTER=ROSTER[:2], PROJECTED=projected):
+            with patch(f"{__name__}.ACTUAL", actual + "\r"):
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        await self.run_function("trigger_attendance_report")
+                    self.assertEqual(self.sent, [])
+                    self.assertEqual(len(self.calls_to(GRAPH)), 0)
+
+            with patch(f"{__name__}.ACTUAL", actual + ",\r"):
+                await self.run_function("trigger_attendance_report")
+            report = self.assert_sent("Attendance Report for 2026-10-08", list(recipients), [])
+            self.assertIn("This Cycle (2026-10-08 to 2026-10-31)", report)
+            self.assertEqual(report["Absence details:"], ["Tess Tenor AWOL?"])
+
     async def test_projected_attendance_report(self):
         self.set_time(real.datetime(2026, 10, 15, 18, 0, tzinfo=real.timezone.utc))
         await self.run_function("trigger_projected_attendance_report")
@@ -682,11 +703,11 @@ class ReportTests(EndToEndTestCase):
                             {"Voice part mismatch": ["Monday ChoirGenius", "Ben Bass Bass 2 Tenor 1"]},
                         )
 
-    async def test_clean_consistency_report_only_sends_on_post(self):
+    def _set_consistency_fixture(self, concert_dates: str, ben_status: str = "Yes"):
         recipients = ("attendance@example.com", "maintainer@example.com")
         self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
         roster = [
-            ("Ben Bass", "Bass 2", "Yes", "Yes", "Yes", "Yes"),
+            ("Ben Bass", "Bass 2", ben_status, "Yes", "Yes", "Yes"),
             ("Tess Tenor", "Tenor 1", "Partial", "Yes", "Yes", "Yes"),
         ]
         self._patch(
@@ -696,13 +717,16 @@ class ReportTests(EndToEndTestCase):
                 AUDITIONS=[(name, "2026-27", "Accepted") for name, *_ in roster],
                 ACTIVE=[(name, _email(name), part) for name, part, *_ in roster],
                 CONCERTS=(
-                    "Forecast\r,Concert,Concert\r,10-30-2026,10-31-2026\r"
+                    f"Forecast\r,Concert,Concert\r,{concert_dates}\r"
                     "Ben Bass,1,1\r"
                     "Tess Tenor,1,0\r"
                 ),
             )
         )
 
+        return recipients
+
+    async def _assert_clean_consistency_report(self, recipients):
         for _ in range(2):
             await self.run_function("trigger_consistency_report")
             self.assertEqual(self.sent, [])
@@ -716,9 +740,26 @@ class ReportTests(EndToEndTestCase):
             list(recipients),
             [],
         )
+        self.assertIn("Concert Attendance Issues", report)
         self.assertIn("Email address mismatch", report)
         self.assertIn("Voice part mismatch", report)
         self.assertFalse(any(report.values()), report)
+
+    async def test_clean_consistency_report_only_sends_on_post(self):
+        recipients = self._set_consistency_fixture("10-30-2026,10-31-2026")
+        await self._assert_clean_consistency_report(recipients)
+
+    async def test_pre_cycle_concerts_do_not_trigger_consistency_warnings(self):
+        recipients = self._set_consistency_fixture("06-29-2026,06-30-2026", ben_status="Maybe")
+        await self._assert_clean_consistency_report(recipients)
+
+    async def test_missing_concert_date_stops_scheduled_consistency_report(self):
+        self._set_consistency_fixture(",10-31-2026")
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                await self.run_function("trigger_consistency_report")
+            self.assertEqual(self.sent, [])
+            self.assertEqual(len(self.calls_to(GRAPH)), 0)
 
     async def test_member_nags(self):
         await self.run_function("trigger_member_nags")
