@@ -388,6 +388,46 @@ class MondayResponseTests(EndToEndTestCase):
         for message, (subject, to) in zip(self.sent[1:], welcomes, strict=True):
             self.assert_message(message, subject, [to], staff)
 
+    async def test_empty_auditions_still_report_consistency_issues(self):
+        recipients = ("attendance@example.com", "maintainer@example.com")
+        self._patch(patch("consistency_report.CONSISTENCY_EMAILS", recipients))
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+
+        for count in (1, 2):
+            await self.run_function("trigger_consistency_report")
+            self.assertEqual(len(self.sent), count)
+            report = self.assert_message(
+                self.sent[-1],
+                "ChoirGenius vs Monday.com consistency check failed! (as of 2026-10-17 09:00:00 EDT)",
+                list(recipients),
+                [],
+            )
+            self.assertEqual(report["Audition status 'Accepted', but not in Roster"], [])
+            self.assertEqual(report["ChoirGenius 'Active', but not in Roster"], ["Mystery Guest"])
+            self.assertEqual(report["On the October roster*, but not 'Active' in CG"], ["Sam Soprano"])
+
+    async def test_empty_auditions_keep_returning_member_welcomes(self):
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+        staff = list(self.staff)
+        returners = [("May", "may@example.com"), ("Rita", "rita@example.com"), ("Join", "join@example.com")]
+
+        for count in (4, 8):
+            await self.run_function("trigger_looking_ahead")
+            self.assertEqual(len(self.sent), count)
+            report, *welcomes = self.sent[-4:]
+            groups = self.assert_message(report, "Looking ahead to December (as of 2026-10-17)", staff, [])
+            self.assertEqual(groups["0 accepted auditionees are on the sidelines this cycle:"], [])
+            self.assertEqual(groups["3 members are returning for December:"], ["May Be", "Rita Returner", "Join Er"])
+            for message, (first, address) in zip(welcomes, returners, strict=True):
+                self.assert_message(message, f"Welcome back to Cantori, {first}!", [address], staff)
+
+    async def test_failed_queries_with_empty_auditions_block_mail(self):
+        self._patch(patch(f"{__name__}.AUDITIONS", []))
+        for status in (200, 503):
+            for name in ("consistency_report", "looking_ahead_report", "welcome_emails"):
+                with self.subTest(status=status, function=name):
+                    await self._assert_board_failure(monday.AUDITION_BOARD_ID, status, "synthetic-error", name)
+
 
 class LookingAheadScheduleTests(EndToEndTestCase):
     staff = ("attendance@example.com", "maintainer@example.com", "coordinator@example.com")

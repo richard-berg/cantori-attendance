@@ -62,8 +62,18 @@ def _parse_voice_part_column(json_response) -> dict[str, dict[str, str]]:
     return ret
 
 
+def _raise_for_graphql_errors(payload: dict[str, Any]) -> None:
+    if payload.get("errors"):
+        raise RuntimeError("Monday.com query returned GraphQL errors")
+
+
 def parse_audition_query(json_response) -> pandas.DataFrame:
+    _raise_for_graphql_errors(json_response)
     items = json_response["data"]["boards"][0]["items_page"]["items"]
+    if not isinstance(items, list):
+        raise TypeError("Monday.com audition items must be a list")
+    if not items:
+        return pandas.DataFrame(columns=["Name", "Group", "EMAIL", "RESULT"])
 
     records = []
     for item in items:
@@ -141,6 +151,5 @@ async def _query_monday(api_key: str, board_id: str, graphql_query: str) -> Any:
         raise RuntimeError(f"Monday.com query failed (HTTP {response.status_code})")
 
     payload = json.loads(response.text)
-    if payload.get("errors"):
-        raise RuntimeError("Monday.com query returned GraphQL errors")
+    _raise_for_graphql_errors(payload)
     return payload
