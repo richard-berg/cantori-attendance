@@ -29,13 +29,22 @@ generated file in a browser to inspect it.
 
 ## Looking ahead report
 
-Twice per concert cycle (halfway between the cycle's first rehearsal and its
-concert, and 14 days before the concert), a report about the next cycle is sent
-to attendance@, Richard, and Janara. It lists next-cycle "Maybes", returning
-members, accepted auditionees who are sitting out the current cycle, next-cycle
-singers who aren't active in ChoirGenius, and likely departures. On the second
-send date, returning members and auditionees joining the next cycle each receive
-a welcome email. Nothing is sent during the last cycle of the season.
+The timer schedules the Looking Ahead report halfway between the first
+rehearsal and the concert, and 14 days before the concert. If those dates
+coincide, the timer sends only one staff report. For example, with a first
+rehearsal on October 3 and a concert on October 31, both dates fall on
+October 17.
+
+The report goes to attendance@, Richard, and Janara. It lists next-cycle
+"Maybes", returning members, accepted auditionees who are sitting out the
+current cycle, next-cycle singers who aren't active in ChoirGenius, and
+likely departures.
+
+The timer sends welcomes 14 days before the current cycle's concert, even
+when that date is also the midpoint. Returning members and accepted
+auditionees joining the next cycle each receive one welcome email if they
+have an email address on file. Nothing is sent during the last cycle of the
+season.
 
 ## Redirecting all email to one person
 
