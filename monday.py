@@ -30,8 +30,13 @@ def _parse_roster_item(
     ret: dict[str | date, str] = {"Name": board_item["name"]}
     for column_value in board_item["column_values"]:
         field = _roster_column_key(column_value["column"]["title"])
-        ret[field] = column_value["text"]
+        text = column_value["text"]
+        if isinstance(field, date) and text is not None and not isinstance(text, str):
+            raise RuntimeError("Monday.com roster item has invalid concert text")
+        ret[field] = text
 
+    if "Email" not in ret:
+        raise RuntimeError("Monday.com roster item is missing an Email column")
     voice_part = ret["Voice Part"]
     ret.update(voice_part_metadata[voice_part])  # type: ignore
     return ret

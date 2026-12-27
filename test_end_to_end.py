@@ -432,6 +432,23 @@ class MondayResponseTests(EndToEndTestCase):
         continuing = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
         values = continuing["column_values"]
         values.remove(next(value for value in values if value["column"]["title"] == CYCLES[0]))
+        await self._assert_invalid_roster_blocks_mail(board, "missing a concert column")
+
+    async def test_missing_email_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        returning = next(item for item in board["items_page"]["items"] if item["name"] == "May Be")
+        values = returning["column_values"]
+        values.remove(next(value for value in values if value["column"]["title"] == "Email"))
+        await self._assert_invalid_roster_blocks_mail(board, "missing an Email column")
+
+    async def test_boolean_current_concert_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        continuing = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
+        current = next(value for value in continuing["column_values"] if value["column"]["title"] == CYCLES[0])
+        current["text"] = False
+        await self._assert_invalid_roster_blocks_mail(board, "invalid concert text")
+
+    async def _assert_invalid_roster_blocks_mail(self, board: dict, error: str) -> None:
         self._patch(patch(f"{__name__}._roster_board", return_value=board))
         self._patch(patch(f"{__name__}.AUDITIONS", []))
 
@@ -443,7 +460,7 @@ class MondayResponseTests(EndToEndTestCase):
                 ("trigger_consistency_report", {}),
             ):
                 with self.subTest(invocation=invocation, function=name):
-                    with self.assertRaisesRegex(RuntimeError, "missing a concert column"):
+                    with self.assertRaisesRegex(RuntimeError, error):
                         await self.run_function(name, **kwargs)
                     self.assertEqual(self.calls_to(GRAPH), [])
                     self.assertEqual(self.sent, [])

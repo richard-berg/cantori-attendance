@@ -38,7 +38,8 @@ class RosterQueryTests(TestCase):
             "settings_str": '{"labels": {}, "labels_positions_v2": {}, "labels_colors": {}}',
         }
         self.concert = {"title": "Oct 30-31, 2026"}
-        self.values = [{"column": voice, "text": "Bass"}]
+        self.email = {"column": {"title": "Email"}, "text": "singer@example.com"}
+        self.values = [{"column": voice, "text": "Bass"}, self.email]
         singer = {"name": "Example Singer", "column_values": self.values}
         board = {"columns": [voice, self.concert], "items_page": {"items": [singer]}}
         self.response = {"data": {"boards": [board]}}
@@ -46,6 +47,31 @@ class RosterQueryTests(TestCase):
     def test_concert_declared_on_board_but_missing_from_all_items(self):
         with self.assertRaisesRegex(RuntimeError, "missing a concert column"):
             _parse_roster_query(self.response)
+
+    def test_missing_email_is_rejected(self):
+        self.values.remove(self.email)
+        self.values.append({"column": self.concert, "text": "Yes"})
+        with self.assertRaisesRegex(RuntimeError, "missing an Email column"):
+            _parse_roster_query(self.response)
+
+    def test_explicit_blank_emails_are_valid(self):
+        self.values.append({"column": self.concert, "text": "Yes"})
+        for blank in ("", None):
+            with self.subTest(blank=blank):
+                self.email["text"] = blank
+                roster = _parse_roster_query(self.response)
+                if blank is None:
+                    self.assertTrue(roster["Email"].isna().all())
+                else:
+                    self.assertEqual(roster["Email"].iloc[0], "")
+
+    def test_invalid_concert_status_types_are_rejected(self):
+        self.values.append({"column": self.concert, "text": "Yes"})
+        for invalid in (False, 0, [], {}):
+            with self.subTest(invalid=invalid):
+                self.values[-1]["text"] = invalid
+                with self.assertRaisesRegex(RuntimeError, "invalid concert text"):
+                    _parse_roster_query(self.response)
 
     def test_explicit_blank_concert_statuses_are_valid(self):
         self.values.append({"column": self.concert, "text": ""})
