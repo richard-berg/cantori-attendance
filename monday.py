@@ -26,28 +26,31 @@ def _roster_column_key(title: str) -> str | date:
 
 def _parse_roster_item(
     board_item: dict[str, Any], voice_part_metadata: dict[str, dict[str, str]]
-) -> dict[str | date, str]:
+) -> dict[str | date, str | None]:
     # report_utils imports monday for the roster board link.
     from report_utils import MondayConcertState
 
     name = board_item["name"]
     if not isinstance(name, str) or not name.strip():
         raise RuntimeError("Monday.com roster item has invalid name")
-    ret: dict[str | date, str] = {"Name": name}
+    ret: dict[str | date, str | None] = {"Name": name}
     for column_value in board_item["column_values"]:
         field = _roster_column_key(column_value["column"]["title"])
         text = column_value["text"]
-        if field == "Email" and text is not None and not isinstance(text, str):
-            raise RuntimeError("Monday.com roster item has invalid Email text")
-        if isinstance(field, date) and text is not None:
-            if not isinstance(text, str) or (text != "" and text not in MondayConcertState):
-                raise RuntimeError("Monday.com roster item has invalid concert text")
+        if text is not None and not isinstance(text, str):
+            raise RuntimeError("Monday.com roster item has invalid column text")
+        if isinstance(field, date) and text and text not in MondayConcertState:
+            raise RuntimeError("Monday.com roster item has invalid concert text")
+        # Different date labels can resolve to the same last day of a concert.
+        if field in ret and ret[field] != text and (isinstance(field, date) or field in ("Name", "Email", "Voice Part")):
+            raise RuntimeError("Monday.com roster item has conflicting column values")
         ret[field] = text
 
     if "Email" not in ret:
         raise RuntimeError("Monday.com roster item is missing an Email column")
     voice_part = ret["Voice Part"]
-    ret.update(voice_part_metadata[voice_part])  # type: ignore
+    if voice_part is not None:
+        ret.update(voice_part_metadata[voice_part])
     return ret
 
 

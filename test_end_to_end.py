@@ -461,6 +461,19 @@ class MondayResponseTests(EndToEndTestCase):
                 returning["name"] = name
                 await self._assert_invalid_roster_blocks_mail(board)
 
+    async def test_malformed_voice_part_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        singer = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
+        voice = next(v for v in singer["column_values"] if v["column"]["title"] == "Voice Part")
+        voice["text"] = False
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_conflicting_concert_keys_with_empty_auditions_block_mail(self):
+        board = _roster_board()
+        singer = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
+        singer["column_values"].append({"column": {"title": "Oct 31, 2026"}, "text": ""})
+        await self._assert_invalid_roster_blocks_mail(board)
+
     async def test_invalid_email_with_empty_auditions_blocks_mail(self):
         board = _roster_board()
         returning = next(item for item in board["items_page"]["items"] if item["name"] == "May Be")
