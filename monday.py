@@ -30,7 +30,10 @@ def _parse_roster_item(
     # report_utils imports monday for the roster board link.
     from report_utils import MondayConcertState
 
-    ret: dict[str | date, str] = {"Name": board_item["name"]}
+    name = board_item["name"]
+    if not isinstance(name, str) or not name.strip():
+        raise RuntimeError("Monday.com roster item has invalid name")
+    ret: dict[str | date, str] = {"Name": name}
     for column_value in board_item["column_values"]:
         field = _roster_column_key(column_value["column"]["title"])
         text = column_value["text"]
