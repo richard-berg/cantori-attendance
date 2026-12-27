@@ -27,12 +27,16 @@ def _roster_column_key(title: str) -> str | date:
 def _parse_roster_item(
     board_item: dict[str, Any], voice_part_metadata: dict[str, dict[str, str]]
 ) -> dict[str | date, str]:
+    # report_utils imports monday for the roster board link.
+    from report_utils import MondayConcertState
+
     ret: dict[str | date, str] = {"Name": board_item["name"]}
     for column_value in board_item["column_values"]:
         field = _roster_column_key(column_value["column"]["title"])
         text = column_value["text"]
-        if isinstance(field, date) and text is not None and not isinstance(text, str):
-            raise RuntimeError("Monday.com roster item has invalid concert text")
+        if isinstance(field, date) and text is not None:
+            if not isinstance(text, str) or (text != "" and text not in MondayConcertState):
+                raise RuntimeError("Monday.com roster item has invalid concert text")
         ret[field] = text
 
     if "Email" not in ret:

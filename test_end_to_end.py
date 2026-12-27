@@ -360,21 +360,25 @@ class MondayResponseTests(EndToEndTestCase):
             return response
 
         self.route("POST", "api.monday.com/v2", reply)
-        req = func.HttpRequest("POST", f"https://localhost/api/{name}", body=b"")
+        kwargs = {}
+        if name.startswith("post_"):
+            route = name.removeprefix("post_")
+            kwargs["req"] = func.HttpRequest("POST", f"https://localhost/api/{route}", body=b"")
         with self.assertLogs(level="DEBUG") as logs:
             # Allow the application to reject the response without logging anything.
             logging.debug("Testing %s with a failed Monday query", name)
             with self.assertRaises(Exception) as failure:
-                await self.run_function(f"post_{name}", req=req)
+                await self.run_function(name, **kwargs)
         self.assertTrue(failure_served, "The function failed before reaching the injected board response")
         self.assertNotIn(marker, str(failure.exception))
         self.assertFalse(any(marker in line for line in logs.output), "Monday payload logged")
         self.assertEqual(len(self.calls_to(GRAPH)), 0)
+        self.assertEqual(self.sent, [])
 
     async def test_failed_queries_block_reports_and_welcomes(self):
         for board_id in (monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID):
             for status, marker in ((200, "synthetic-graphql-detail-8b21"), (503, "synthetic-http-detail-32c0")):
-                for name in ("looking_ahead_report", "welcome_emails"):
+                for name in ("post_looking_ahead_report", "post_welcome_emails"):
                     with self.subTest(board=board_id, status=status, function=name):
                         await self._assert_board_failure(board_id, status, marker, name)
 
@@ -432,45 +436,57 @@ class MondayResponseTests(EndToEndTestCase):
         continuing = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
         values = continuing["column_values"]
         values.remove(next(value for value in values if value["column"]["title"] == CYCLES[0]))
-        await self._assert_invalid_roster_blocks_mail(board, "missing a concert column")
+        await self._assert_invalid_roster_blocks_mail(board)
+
+    async def test_concert_missing_from_all_items_with_empty_auditions_blocks_mail(self):
+        board = _roster_board()
+        board["columns"].append({"title": CYCLES[0], "settings_str": "{}"})
+        for item in board["items_page"]["items"]:
+            values = item["column_values"]
+            values.remove(next(value for value in values if value["column"]["title"] == CYCLES[0]))
+        await self._assert_invalid_roster_blocks_mail(board)
 
     async def test_missing_email_with_empty_auditions_blocks_mail(self):
         board = _roster_board()
         returning = next(item for item in board["items_page"]["items"] if item["name"] == "May Be")
         values = returning["column_values"]
         values.remove(next(value for value in values if value["column"]["title"] == "Email"))
-        await self._assert_invalid_roster_blocks_mail(board, "missing an Email column")
+        await self._assert_invalid_roster_blocks_mail(board)
 
     async def test_boolean_current_concert_with_empty_auditions_blocks_mail(self):
+        await self._assert_invalid_current_concert_blocks_mail(False)
+
+    async def test_malformed_current_concert_with_empty_auditions_blocks_mail(self):
+        for invalid in ("Yes ", "yes", " ", "Unknown", 0, [], {}):
+            with self.subTest(invalid=invalid):
+                await self._assert_invalid_current_concert_blocks_mail(invalid)
+
+    async def _assert_invalid_current_concert_blocks_mail(self, invalid: object) -> None:
         board = _roster_board()
         continuing = next(item for item in board["items_page"]["items"] if item["name"] == "Ben Bass")
-        current = next(value for value in continuing["column_values"] if value["column"]["title"] == CYCLES[0])
-        current["text"] = False
-        await self._assert_invalid_roster_blocks_mail(board, "invalid concert text")
+        values = {value["column"]["title"]: value for value in continuing["column_values"]}
+        self.assertEqual(values[CYCLES[1]]["text"], "Yes")
+        values[CYCLES[0]]["text"] = invalid
+        await self._assert_invalid_roster_blocks_mail(board)
 
-    async def _assert_invalid_roster_blocks_mail(self, board: dict, error: str) -> None:
-        self._patch(patch(f"{__name__}._roster_board", return_value=board))
-        self._patch(patch(f"{__name__}.AUDITIONS", []))
+    async def _assert_invalid_roster_blocks_mail(self, board: dict) -> None:
+        def invalid_roster(payload):
+            payload["data"]["boards"][0].update(board)
 
-        req = func.HttpRequest("POST", "https://localhost/api/welcome_emails", body=b"")
-        for invocation in range(2):
-            for name, kwargs in (
-                ("trigger_looking_ahead", {}),
-                ("post_welcome_emails", {"req": req}),
-                ("trigger_consistency_report", {}),
-            ):
-                with self.subTest(invocation=invocation, function=name):
-                    with self.assertRaisesRegex(RuntimeError, error):
-                        await self.run_function(name, **kwargs)
-                    self.assertEqual(self.calls_to(GRAPH), [])
-                    self.assertEqual(self.sent, [])
+        with patch(f"{__name__}.AUDITIONS", []):
+            for invocation in range(2):
+                for name in ("trigger_looking_ahead", "post_welcome_emails", "trigger_consistency_report"):
+                    with self.subTest(invocation=invocation, function=name):
+                        await self._assert_board_failure(
+                            monday.ROSTER_BOARD_ID, 200, "synthetic-invalid-roster", name, invalid_roster
+                        )
 
     async def _assert_blocked_with_empty_auditions(
         self, status: int, mutate: Callable[[dict], None] | None = None
     ) -> None:
         with patch(f"{__name__}.AUDITIONS", []):
             for board_id in (monday.ROSTER_BOARD_ID, monday.AUDITION_BOARD_ID):
-                for name in ("consistency_report", "looking_ahead_report", "welcome_emails"):
+                for name in ("post_consistency_report", "post_looking_ahead_report", "post_welcome_emails"):
                     with self.subTest(board=board_id, status=status, function=name):
                         await self._assert_board_failure(board_id, status, "synthetic-failure", name, mutate)
 

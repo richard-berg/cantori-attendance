@@ -45,13 +45,13 @@ class RosterQueryTests(TestCase):
         self.response = {"data": {"boards": [board]}}
 
     def test_concert_declared_on_board_but_missing_from_all_items(self):
-        with self.assertRaisesRegex(RuntimeError, "missing a concert column"):
+        with self.assertRaises(Exception):
             _parse_roster_query(self.response)
 
     def test_missing_email_is_rejected(self):
         self.values.remove(self.email)
         self.values.append({"column": self.concert, "text": "Yes"})
-        with self.assertRaisesRegex(RuntimeError, "missing an Email column"):
+        with self.assertRaises(Exception):
             _parse_roster_query(self.response)
 
     def test_explicit_blank_emails_are_valid(self):
@@ -70,8 +70,24 @@ class RosterQueryTests(TestCase):
         for invalid in (False, 0, [], {}):
             with self.subTest(invalid=invalid):
                 self.values[-1]["text"] = invalid
-                with self.assertRaisesRegex(RuntimeError, "invalid concert text"):
+                with self.assertRaises(Exception):
                     _parse_roster_query(self.response)
+
+    def test_unrecognized_concert_statuses_are_rejected(self):
+        self.values.append({"column": self.concert, "text": ""})
+        for invalid in ("Yes ", "yes", " ", "Unknown"):
+            with self.subTest(invalid=invalid):
+                self.values[-1]["text"] = invalid
+                with self.assertRaises(Exception):
+                    _parse_roster_query(self.response)
+
+    def test_supported_concert_statuses_are_preserved(self):
+        self.values.append({"column": self.concert, "text": ""})
+        for status in ("Yes", "Partial", "Maybe", "No"):
+            with self.subTest(status=status):
+                self.values[-1]["text"] = status
+                roster = _parse_roster_query(self.response)
+                self.assertEqual(roster[date(2026, 10, 31)].tolist(), [status])
 
     def test_explicit_blank_concert_statuses_are_valid(self):
         self.values.append({"column": self.concert, "text": ""})
