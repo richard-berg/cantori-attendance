@@ -85,6 +85,9 @@ class LookingAheadScheduleTests(TestCase):
     def test_send_dates(self):
         self.assertEqual(looking_ahead_send_dates(FIRST_REHEARSAL, CYCLE_TO), (MIDPOINT, FINAL))
 
+    def test_midpoint_and_final_coincide_for_a_28_day_cycle(self):
+        self.assertEqual(looking_ahead_send_dates(date(2026, 10, 3), CYCLE_TO), (FINAL, FINAL))
+
     def test_next_concert_cycle(self):
         roster = _data().roster
         self.assertEqual(next_concert_cycle(roster, CYCLE_TO), NEXT_CYCLE_TO)
