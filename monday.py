@@ -1,4 +1,5 @@
 import json
+import re
 from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
@@ -12,38 +13,70 @@ ROSTER_BOARD_ID = "18414062540"
 AUDITION_BOARD_ID = "3767283316"
 
 
-def _parse_roster_item(
-    board_item: dict[str, Any], voice_part_metadata: dict[str, dict[str, str]]
-) -> dict[str | date, str]:
+def _roster_key(title: str) -> str | date:
+    """Parse concert dates and same-month ranges without losing a malformed cycle."""
+    header = title.strip()
+    match = re.fullmatch(r"([A-Za-z]+)\s+(\d{1,2})(?:\s*-\s*(\d{1,2}))?,\s+(\d{4})", header)
+    if not match:
+        if re.match(r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d", header, re.I):
+            raise ValueError("Malformed concert date")
+        return title
+
+    month, first, last, year = match.groups()
+    start = datetime.strptime(f"{month} {first}, {year}", "%b %d, %Y").date()
+    if last is None:
+        return start
+    end = start.replace(day=int(last))
+    if end < start:
+        raise ValueError("Reversed concert dates")
+    return end
+
+
+def _parse_roster_item(board_item: dict[str, Any]) -> dict[str | date, str]:
     ret: dict[str | date, str] = {"Name": board_item["name"]}
     for column_value in board_item["column_values"]:
-        field = column_value["column"]["title"]
-        try:
-            if "-" in field:
-                first_date = field[field.index(" ") + 1 : field.index("-") + 1]
-                parse_me = field.replace(first_date, "")
-            else:
-                parse_me = field
-
-            # might raise
-            cycle_end = datetime.strptime(parse_me, r"%b %d, %Y").date()
-            ret[cycle_end] = column_value["text"]
-        except ValueError:
-            ret[field] = column_value["text"]
-
-    voice_part = ret["Voice Part"]
-    ret.update(voice_part_metadata[voice_part])  # type: ignore
+        key = _roster_key(column_value["column"]["title"])
+        if key in ret:
+            raise ValueError("Ambiguous Monday roster column")
+        ret[key] = column_value["text"]
     return ret
 
 
-def _parse_roster_query(json_response) -> pandas.DataFrame:
-    voice_part_metadata = _parse_voice_part_column(json_response)
-    items = json_response["data"]["boards"][0]["items_page"]["items"]
+def _roster_records(json_response) -> list[dict[str | date, str]]:
+    try:
+        (board,) = json_response["data"]["boards"]
+        page = board["items_page"]
+        items = page["items"]
+        count = board["items_count"]
+        if not isinstance(items, list) or not items or type(count) is not int or count != len(items):
+            raise ValueError
+        if page.get("cursor") is not None or count > 500 or (count == 500 and "cursor" not in page):
+            raise ValueError
 
-    roster = []
-    for item in items:
-        roster.append(_parse_roster_item(item, voice_part_metadata))
-    return pandas.DataFrame.from_records(roster)
+        roster = [_parse_roster_item(item) for item in items]
+        columns = roster[0].keys()
+        required = {"Name", "Voice Part", "Email", "Chorus Emails"}
+        if not required.issubset(columns) or not any(isinstance(c, date) for c in columns):
+            raise ValueError
+        if any(row.keys() != columns for row in roster):
+            raise ValueError
+        # A truncated response can omit a whole concert from every row.
+        declared = {_roster_key(column["title"]) for column in board["columns"]}
+        if any(isinstance(key, date) and key not in columns for key in declared):
+            raise ValueError
+
+        # A blank voice part has no derived sort order or colors. Check the
+        # source columns above before adding optional presentation metadata.
+        metadata = _parse_voice_part_column(json_response)
+        for row in roster:
+            row.update(metadata.get(row["Voice Part"], {}).items())
+        return roster
+    except (AttributeError, KeyError, TypeError, ValueError, StopIteration):
+        raise ValueError("Incomplete Monday roster") from None
+
+
+def _parse_roster_query(json_response) -> pandas.DataFrame:
+    return pandas.DataFrame.from_records(_roster_records(json_response))
 
 
 def _parse_voice_part_column(json_response) -> dict[str, dict[str, str]]:
@@ -88,7 +121,9 @@ async def get_monday_roster(api_key: str) -> pandas.DataFrame:
               title
               settings_str
             }
+            items_count
             items_page(limit:500) {
+                cursor
                 items {
                     name
                     column_values {
@@ -137,10 +172,10 @@ async def _query_monday(api_key: str, board_id: str, graphql_query: str) -> Any:
     outer_json = {"query": graphql_query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
-    if not response.is_success:
-        raise RuntimeError(f"Monday.com query failed (HTTP {response.status_code})")
-
+    response.raise_for_status()
+    if response.status_code == httpx.codes.PARTIAL_CONTENT:
+        raise ValueError("Incomplete Monday response")
     payload = json.loads(response.text)
-    if payload.get("errors"):
-        raise RuntimeError("Monday.com query returned GraphQL errors")
+    if not isinstance(payload, dict) or payload.get("errors") or not payload.get("data"):
+        raise ValueError("Incomplete Monday query")
     return payload
